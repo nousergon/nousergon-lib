@@ -13,7 +13,8 @@ Each row has the owner's own text, from lines that somebody wrote for him::
 A pull request has the first line in its own body or in an issue that it closes. An ask may have the command and the link too.
 ``holds`` says what stands still until he did the step, so that he can be called for it. Null means that it can wait. ``say``
 and ``holds`` are the sentences as they were written: whoever shows them makes them safe for the place. Without the line ``say`` is null, the record
-names the item, and the check asks for attention once one has waited for ``UNSAID_HOURS``.
+names the item, and the check asks for attention once one has waited for ``UNSAID_HOURS``. A sentence longer than ``SENTENCE``
+characters counts as none, and the record says so.
 
 A merge that he can't do yet has no row. The record names it with the reason and asks for attention after the same time. It also names
 each pull request whose text leaves the merge to him (``Merge: Brian`` or ``Merge: owner``) without the label, at once. Somebody then
@@ -67,8 +68,11 @@ UNSAID_HOURS = 6
 DONE_HOURS = 24
 DONE_ROWS = 5
 OWNER_TIME = ZoneInfo("America/Los_Angeles")
-STEP = re.compile(r"^Your step:[ \t]*(\S.{0,299})$", re.MULTILINE)
-HOLDS = re.compile(r"^Holds up:[ \t]*(\S.{0,299})$", re.MULTILINE)
+#: The longest sentence that is read from a line.
+SENTENCE = 300
+STEP = re.compile(rf"^Your step:[ \t]*(\S.{{0,{SENTENCE - 1}}})$", re.MULTILINE)
+STEP_LINE = re.compile(r"^Your step:[ \t]*\S", re.MULTILINE)
+HOLDS = re.compile(rf"^Holds up:[ \t]*(\S.{{0,{SENTENCE - 1}}})$", re.MULTILINE)
 COMMAND = re.compile(r"^Your command:[ \t]*`?([^\s`][^`\n]*?)`?[ \t]*$", re.MULTILINE)
 LINK = re.compile(r"^Your link:[ \t]*(https://\S+)[ \t]*$", re.MULTILINE)
 #: The line that leaves a merge to the owner, as the change-control policy writes it. It is looked for in the text as it is written,
@@ -293,6 +297,19 @@ def _line(pattern: re.Pattern[str], body: str) -> str | None:
     return found[1].rstrip() if found else None
 
 
+def step_problem(body: str | None) -> Literal["missing", "too_long"] | None:
+    """Why this body gives no sentence for the owner. None when it gives one."""
+    text = _plain(body)
+    if STEP.search(text):
+        return None
+    return "too_long" if STEP_LINE.search(text) else "missing"
+
+
+def has_command(body: str | None) -> bool:
+    """Whether the body gives the owner a command to run."""
+    return COMMAND.search(_plain(body)) is not None
+
+
 def _issue(get: Get, repo: str, number: int) -> _Issue | None:
     """An issue, or None when this token can't open it, so that it has no text to give."""
     try:
@@ -304,17 +321,20 @@ def _issue(get: Get, repo: str, number: int) -> _Issue | None:
         return None
 
 
-def _said(body: str) -> dict[str, str | None]:
-    """The owner's step and what waits for it, which belong together and so come from one text."""
+def _said(body: str) -> dict[str, object]:
+    """The owner's step and what waits for it, which belong together and so come from one text. ``too_long`` is for the record only."""
     say = _line(STEP, body)
-    return {"say": say, "holds": _line(HOLDS, body) if say else None}
+    return {"say": say, "holds": _line(HOLDS, body) if say else None, "too_long": step_problem(body) == "too_long"}
 
 
-def _closed_said(get: Get, body: str, repo: str) -> dict[str, str | None]:
-    """What an issue that this body closes says to the owner."""
+def _merge_said(get: Get, body: str, repo: str) -> dict[str, object]:
+    """What a pull request says to the owner, or else an issue that it closes."""
+    own = _said(body)
+    if own["say"]:
+        return own
     issues = (_issue(get, name, number) for name, number in sorted(closed_by(body, repo)))
-    told = (_said(_plain(issue.body)) for issue in issues if issue)
-    return next((one for one in told if one["say"]), _said(""))
+    told = [own, *(_said(_plain(issue.body)) for issue in issues if issue)]
+    return next((one for one in told if one["say"]), None) or next((one for one in told if one["too_long"]), own)
 
 
 def _since(get: Get, repo: str, number: int, label: str) -> str:
@@ -367,10 +387,9 @@ def _grade(get: Get, repo: str, number: int, label: str, reviewer: str) -> str |
     if "complexity:low" not in labels and not approved(reviews_of(get, repo, number), sha, reviewer):
         return "missing review"
     body = _plain(pull.body)
-    said = _said(body)
     return {
         "kind": "merge", "item": _item(repo, number), "url": pull.html_url, "title": pull.title,
-        **(said if said["say"] else _closed_said(get, body, repo)), "link": None,
+        **_merge_said(get, body, repo), "link": None,
         "why": _why(body), "step": "command" if failed else "button",
         "command": _command(repo, number, sha, failed), "since": _since(get, repo, number, label), "starts": None, "done": None,
     }
@@ -492,12 +511,13 @@ def measure(owner: str, label: str, reviewer: str, bucket: str, check_id: str, p
     except Exception as exc:  # noqa: BLE001 - keep the last complete rows
         state, detail = "unknown", f"owner list could not be read: {failure_location(exc)}"
     else:
+        too_long = [row.pop("too_long") for row in rows]
         store_rows(check_id, [*rows, *done], bucket=bucket, now=now, publish=publish)
-        unsaid = [row for row in rows if row["say"] is None]
-        late = late or bool(unlabelled) or any(overdue(row["since"]) for row in unsaid)
+        unsaid = [f"{row['item']}{' (too long)' * bool(long)}" for row, long in zip(rows, too_long, strict=True) if row["say"] is None]
+        late = late or bool(unlabelled) or any(overdue(row["since"]) for row in rows if row["say"] is None)
         state, detail = "attention" if late else "ok", ", ".join(f"{count} {reason}" for reason, count in sorted(counts.items()))
         if unsaid:
-            detail += f"; {len(unsaid)} without a sentence for the owner: " + ", ".join(str(row["item"]) for row in unsaid)
+            detail += f"; {len(unsaid)} without a sentence for the owner: " + ", ".join(unsaid)
         if hidden:
             detail += "; not shown: " + ", ".join(hidden)
     return [Measurement(key=owner, state=state, detail=detail, observed_at=now, max_age=MAX_AGE, final_at=now)]

@@ -4,7 +4,8 @@ runs for.
 The commands run where the App's credentials are, inside the operator's own workflow or function::
 
     nousergon-agent-pr push  --config APP.yaml --repo NAME --head BRANCH --bundle FILE
-    nousergon-agent-pr open  --config APP.yaml --repo NAME --head BRANCH --title TITLE --body-file FILE [--draft]
+    nousergon-agent-pr open  --config APP.yaml --repo NAME --head BRANCH --title TITLE --body-file FILE [--draft] \
+        [--label NAME]
     nousergon-agent-pr merge --config APP.yaml --repo NAME --pull N --head SHA
     nousergon-agent-pr review --config APP.yaml --repo NAME --pull N --head SHA --verdict PASS --reviewer openai \
         --writer anthropic --body-file FILE
@@ -18,6 +19,11 @@ In public repositories, ``issue-create``, ``issue-edit``, ``issue-comment`` and 
 and the patterns in ``AGENT_PR_PRIVATE_NAMES``. Findings count the title as line 1 when supplied. An issue starts
 with a parent track or the ``ad-hoc`` label, in the repository doing the work. A ``Private:`` reason permits another
 repository and is required in each repository listed in ``AGENT_PR_REASON_REPOSITORIES``.
+
+An open issue with :data:`ASK_LABEL`, and a pull request opened with it, waits for the owner. Its text needs the line that tells
+him his step, and an issue also the line that says when it closes, as :mod:`~nousergon_lib.pull_asks` and
+:mod:`~nousergon_lib.gates.closes_when` read them. ``issue-create`` adds the second line itself when the text has a command
+for him and no such line: that command closes the issue. An issue that Shipru builds (``ready:shipru``) asks him nothing.
 
 What a red line is comes from :func:`~nousergon_lib.redline.policy_at`: the
 shared rules and the repository's own file on ``main``, as the pull request check reads them. Whether it needs
@@ -75,10 +81,11 @@ from functools import cache, partial
 from pathlib import Path
 from typing import Protocol, cast, get_args
 
-from nousergon_lib import github_app, github_http
+from nousergon_lib import github_app, github_http, pull_asks
+from nousergon_lib.gates import closes_when
 from nousergon_lib.github_app import CredentialConfig, CredentialError, mode_token
 from nousergon_lib.github_http import api_json
-from nousergon_lib.issue_rules import Stopped, check_start, check_text
+from nousergon_lib.issue_rules import Stopped, check_ask, check_start, check_text
 from nousergon_lib.merge_policy import Family, complexity_at, may_judge, review_required, reviewed_at, reviewers
 from nousergon_lib.merge_queue import active_merge_queue, required_contexts
 from nousergon_lib.principles_review import git_command
@@ -766,10 +773,11 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
                 _issue_id(issue, "id")
             elif not changes:
                 raise Stopped("refused", "input")
+        names_itself = False
         current = issue.get("parent_issue_url")
         if current is not None:
             current = _parent_url(current)
-        if "ready:shipru" in labels:
+        if "ready:shipru" in labels or ASK_LABEL in labels:
             final_state = state or ("open" if creating else issue.get("state"))
             if final_state not in ISSUE_STATES:
                 raise Stopped("failed", "github_answer_malformed")
@@ -780,11 +788,16 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
                 if final_body is not None and not isinstance(final_body, str):
                     raise Stopped("failed", "github_answer_malformed")
                 final_body = final_body or ""
-                if not creating and parent is None and current is None and "ad-hoc" not in labels:
-                    current = _read_parent(config, args, path)
-                local = check_start(repo.full_name, final_body, labels, has_parent=parent is not None or current is not None)
-                _check_files(repo, final_body, log, local=local)
-                _check_cases(final_body)
+                if "ready:shipru" in labels:
+                    if not creating and parent is None and current is None and "ad-hoc" not in labels:
+                        current = _read_parent(config, args, path)
+                    local = check_start(repo.full_name, final_body, labels, has_parent=parent is not None or current is not None)
+                    _check_files(repo, final_body, log, local=local)
+                    _check_cases(final_body)
+                else:
+                    names_itself = (creating and closes_when.LINE.search(final_body) is None
+                                    and pull_asks.has_command(final_body))
+                    check_ask(final_body, issue=not names_itself)
         parent_path = None
         unlink = None
         if parent is not None:
@@ -811,6 +824,11 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
                 log.run["unlinked"] = unlink[1]
             related.call("POST", f"{parent_path}/sub_issues", {"sub_issue_id": child, "replace_parent": True})
             del log.run["failed_step"]
+        if names_itself:
+            log.run.update(number=number, failed_step="closes_when")
+            end = f"Closes-when: issue-closed:{repo.full_name}#{number}"
+            repo.call("PATCH", f"{path}/{number}", {"body": f"{(body or '').rstrip()}\n\n{end}\n"})
+            del log.run["failed_step"]
     log.step(args.command, number=number)
 
 
@@ -818,10 +836,19 @@ def _open(args: argparse.Namespace, log: Log) -> None:
     body = Path(args.body_file).read_text(encoding="utf-8")
     if problems := open_refusal(args.head, args.title, body):
         raise Stopped("refused", "input", problems=problems)
+    labels: list[str] = args.labels
+    if ASK_LABEL in labels:
+        check_ask(body, issue=False)
     config = CredentialConfig.load(args.config)
     repo = Repository(config.owner, args.repo, mode_token(config, "open", args.repo))
     log.step("token")
-    log.step("open", **open_pull(repo, head=args.head, title=args.title, body=body, draft=args.draft))
+    _check_labels(repo, labels)
+    opened = open_pull(repo, head=args.head, title=args.title, body=body, draft=args.draft)
+    if labels:
+        log.run.update(opened, failed_step="labels")
+        repo.call("POST", f"/repos/{repo.full_name}/issues/{opened['pull']}/labels", {"labels": labels})
+        del log.run["failed_step"]
+    log.step("open", **opened)
 
 
 def _push(args: argparse.Namespace, log: Log) -> None:
@@ -952,6 +979,7 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     opening.add_argument("--title", required=True)
     opening.add_argument("--body-file", required=True)
     opening.add_argument("--draft", action="store_true")
+    opening.add_argument("--label", dest="labels", action="append", default=[])
     merging = commands.add_parser("merge", help="merge a pull request at one exact commit")
     merging.add_argument("--pull", required=True, type=int)
     pushing = commands.add_parser("push", help="add an agent's commits to its branch")

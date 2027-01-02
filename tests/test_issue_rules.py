@@ -80,3 +80,29 @@ def test_a_timeout_on_the_second_scan_withholds_partial_results(names, monkeypat
     with pytest.raises(issue_rules.Stopped) as caught:
         issue_rules.check_text("secret")
     assert (caught.value.outcome, caught.value.reason, caught.value.fields) == ("failed", "scan_unavailable", {})
+
+
+STEP = "Your step: Choose the prices."
+END = "Closes-when: issue-closed:acme/app#7"
+
+
+@pytest.mark.parametrize(("body", "issue", "reason"), [
+    (None, True, "ask_step_missing"),
+    (f"<!-- {STEP} -->\n{END}", True, "ask_step_missing"),
+    (f"Your step: {'x' * 301}\n{END}", True, "ask_step_too_long"),
+    (f"Your step: {'x' * 301}", False, "ask_step_too_long"),
+    (STEP, True, "ask_end_missing"),
+    (f"{STEP}\nCloses-when: private words", True, "ask_end_missing"),
+    (f"{STEP}\n{END}\n{END}", True, "ask_end_missing"),
+])
+def test_an_ask_reaches_the_owner_without_its_step_or_its_end(body, issue, reason):
+    with pytest.raises(issue_rules.Stopped) as caught:
+        issue_rules.check_ask(body, issue=issue)
+    assert (caught.value.outcome, caught.value.reason) == ("refused", reason)
+    assert "private" not in str(caught.value.fields)
+    assert ("300" in str(caught.value.fields["needs"])) is (reason == "ask_step_too_long")
+
+
+@pytest.mark.parametrize(("body", "issue"), [(f"{STEP}\r\n{END}\r\n", True), (STEP, False), (f"Your step: {'x' * 300}\n{END}", True)])
+def test_a_complete_ask_is_refused(body, issue):
+    issue_rules.check_ask(body, issue=issue)

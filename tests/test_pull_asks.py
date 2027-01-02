@@ -465,6 +465,7 @@ def test_githubs_answer_about_another_item_finishes_a_step(github: Replies) -> N
     ("Closes #5", None, None),
     (f"<!-- {MERGE} -->", None, None),
     ("Your step: " + "a" * 301, None, None),
+    ("Closes #5", "Your step: " + "a" * 301, None),
 ])
 def test_the_owner_reads_a_raw_title_or_a_hidden_text(
         github: Replies, own: str, closed: str | None, say: str | None) -> None:
@@ -474,6 +475,8 @@ def test_the_owner_reads_a_raw_title_or_a_hidden_text(
     row, = published("rows")["rows"]
     assert row["say"] == (say.removeprefix("Your step: ") if say else None)
     assert ("1 without a sentence for the owner: widgets#1" in published("latest")["summary"]) is (say is None)
+    assert ("widgets#1 (too long)" in published("latest")["summary"]) is ("a" * 301 in own + (closed or ""))
+    assert "too_long" not in row
 
 
 def test_an_ask_loses_its_command_or_its_file(github: Replies) -> None:
