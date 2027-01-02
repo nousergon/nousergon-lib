@@ -134,15 +134,20 @@ def test_half_a_log_configuration_is_refused_before_copying(option: str) -> None
 
 
 @mock_aws
-@pytest.mark.parametrize(("publish", "denied"), [(True, False), (True, True), (False, False)],
-                         ids=["interleaved-units-in-time-order", "second-unit-denied", "dry-run-withholds-lines"])
-def test_failed_units_have_their_messages_or_the_copy_is_published_without_partial_logs(
-        publish: bool, denied: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize(("publish", "denied", "endless", "detail"), [
+    (True, (), (), "3 units, 9 lines, 1 skipped"),
+    (False, (), (), "3 units, 9 lines, 1 skipped"),
+    (True, (), ("worker@1",), "3 units, 6 lines, 1 skipped, 1 unreadable: OverflowError at "),
+    (True, ("router", "worker@1", "sync"), (), "3 units, 0 lines, 1 skipped, 3 unreadable: AccessDeniedException at "),
+], ids=["interleaved-units-in-time-order", "dry-run-withholds-lines", "one-unit-with-too-many-pages", "every-unit-denied"])
+def test_failed_units_have_their_messages_and_one_unreadable_log_does_not_lose_the_others(
+        publish: bool, denied: tuple[str, ...], endless: tuple[str, ...], detail: str, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     def copy(database_url: str, schema: str, target: Path) -> dict[str, int]:
         with closing(sqlite3.connect(target)) as made:
             made.execute("""CREATE TABLE job AS SELECT 'router' AS name UNION ALL SELECT 'bad"name'
-                            UNION ALL SELECT 'worker@1' UNION ALL SELECT 'router'""")
-        return {"job": 4}
+                            UNION ALL SELECT 'worker@1' UNION ALL SELECT 'router' UNION ALL SELECT 'sync'""")
+        return {"job": 5}
 
     monkeypatch.setenv("DATABASE_URL", "unused")
     monkeypatch.setattr(table_copy, "copy", copy)
@@ -158,44 +163,54 @@ def test_failed_units_have_their_messages_or_the_copy_is_published_without_parti
     end = int(now.timestamp() * 1000)
     expected = {}
     with Stubber(logs) as stub:
-        for offset, unit in enumerate(("router", "worker@1")):
+        for offset, unit in enumerate(("router", "worker@1", "sync")):
             request = {
                 "logGroupName": "journal", "startTime": end - 86400000, "endTime": end,
                 "filterPattern": f'{{ $._SYSTEMD_UNIT = "{unit}.service" || $.UNIT = "{unit}.service" }}',
             }
-            if denied and unit == "worker@1":
+            if unit in denied:
                 stub.add_client_error("filter_log_events", "AccessDeniedException", "private reason", expected_params=request)
-                break
+                continue
+            if unit in endless:
+                private = [{"timestamp": end - 1, "message": json.dumps({"MESSAGE": "private endless"})}]
+                for _ in range(20):
+                    stub.add_response("filter_log_events", {"events": private, "nextToken": "more"})
+                continue
             events = []
             for number in range(3):
-                at = now.replace(day=1, hour=23, microsecond=(2 * number + offset) * 1000)
+                at = now.replace(day=1, hour=23, microsecond=(3 * number + offset) * 1000)
                 timestamp = int(at.timestamp() * 1000)
                 line = f"private message {number}"
                 events.append({"timestamp": timestamp, "message": json.dumps({"MESSAGE": line})})
                 expected[timestamp] = (unit, at.isoformat(), line)
             stub.add_response("filter_log_events", {"events": events}, request)
-        verdict, finding = table_copy.measure("work", BUCKET, "table-copy", publish, now, None if denied else rows, "journal", units)
+        verdict, finding = table_copy.measure("work", BUCKET, "table-copy", publish, now, rows, "journal", units)
         stub.assert_no_pending_responses()
     assert verdict.state == "ok" and finding.key == "failure-log"
     output = capsys.readouterr().out
     assert "private" not in output + finding.detail
+    assert finding.state == ("unknown" if denied or endless else "ok") and finding.detail.startswith(detail)
     if not publish:
-        assert finding.state == "ok" and "6 rows listed" in verdict.detail
+        assert "9 rows listed" in verdict.detail
         return
     target = tmp_path / "copy.sqlite"
     s3.download_file(BUCKET, "ops/checks/table-copy/work.sqlite", str(target))
     with closing(sqlite3.connect(target)) as made:
-        assert made.execute("SELECT count(*) FROM job").fetchone() == (4,)
-        if denied:
-            assert finding.state == "unknown" and "AccessDeniedException" in finding.detail
-            assert not made.execute("SELECT name FROM sqlite_master WHERE name = 'failure_log'").fetchall()
-        else:
-            assert finding.state == "ok" and "2 units, 6 lines, 1 skipped" in output
-            assert made.execute("SELECT unit, at, line FROM failure_log ORDER BY rowid").fetchall() == [
-                expected[timestamp] for timestamp in sorted(expected)
-            ]
-            listed = s3.get_object(Bucket=BUCKET, Key="ops/checks/table-copy/rows.json")
-            assert json.loads(listed["Body"].read())["rows"] == [{"total": 6}]
+        assert made.execute("SELECT count(*) FROM job").fetchone() == (5,)
+        assert made.execute("SELECT unit, at, line FROM failure_log ORDER BY rowid").fetchall() == [
+            expected[timestamp] for timestamp in sorted(expected)
+        ]
+    listed = s3.get_object(Bucket=BUCKET, Key="ops/checks/table-copy/rows.json")
+    assert json.loads(listed["Body"].read())["rows"] == [{"total": len(expected)}]
+
+
+def test_a_wrong_query_for_the_failed_units_does_not_stop_the_copy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATABASE_URL", "unused")
+    monkeypatch.setattr(table_copy, "copy", lambda database_url, schema, target: target.touch() or {"job": 0})
+    units = tmp_path / "units.yaml"
+    units.write_text("sql: SELECT 1 AS other")
+    verdict, finding = table_copy.measure("work", BUCKET, "table-copy", False, datetime.now(timezone.utc), None, "journal", units)
+    assert (verdict.state, finding.state) == ("ok", "unknown") and finding.detail.startswith("ValueError at ")
 
 
 @mock_aws
