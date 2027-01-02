@@ -753,12 +753,66 @@ def test_levels_change_on_rerun_or_make_an_issue_without_text_look_easy(world: W
     world.now += timedelta(days=28)
     for _ in range(2):
         issue_ledger.measure(settings, "issue-ledger", "console", "bucket", False, world.now)
-    assert world.levels == [[{"repo": "example/a", "number": 2, "demands": 0, "level": None, "whole": None},
-                             {"repo": "example/b", "number": 1, "demands": 15, "level": 2, "whole": reason}]] * 2
+    written = (T0 + timedelta(seconds=1)).isoformat()
+    assert world.levels == [[{"repo": "example/a", "number": 2, "demands": 0, "level": None, "whole": None,
+                              "written_at": written, "landed_at": None},
+                             {"repo": "example/b", "number": 1, "demands": 15, "level": 2, "whole": reason,
+                              "written_at": written, "landed_at": written}]] * 2
+
+
+def test_levels_count_a_completion_on_the_day_it_was_written_or_count_a_drop(world: World, ledger: Ledger) -> None:
+    settings = SETTINGS.model_copy(update={"levels_label": REVIEW_LABEL})
+    written = world.now = datetime(2028, 3, 1, 23, tzinfo=timezone.utc)
+    item = world.add("a", 1, body="Keep all rows together. " * 18)
+    world.label(item, REVIEW_LABEL)
+    landed = world.now = written + timedelta(hours=2)
+    world.close(item)
+    ledger.run(settings=settings)
+    query = "SELECT item, demands, level, written_at, landed_at FROM nousergon.issue_level"
+    days = "SELECT day, level, written, landed FROM console.issue_level_day ORDER BY day"
+    assert ledger.ask(query) == [(item["node_id"], 18, 2, written, landed)]
+    assert ledger.ask(days) == [(written.date(), 2, 1, 0), (landed.date(), 2, 0, 1)]
+    world.close(item, reason="not_planned")
+    ledger.run(settings=settings)
+    assert ledger.ask(query) == [(item["node_id"], 18, 2, written, None)]
+    assert world.levels[-1][0]["landed_at"] is None
+    assert ledger.ask(days) == [(written.date(), 2, 1, 0)]
+
+
+def test_an_edit_transfer_or_late_pass_duplicates_or_reverts_a_level(world: World, ledger: Ledger) -> None:
+    settings = SETTINGS.model_copy(update={"levels_label": REVIEW_LABEL})
+    item = world.add("a", 1, body="Keep all rows together. " * 18)
+    world.label(item, REVIEW_LABEL)
+    ledger.run(settings=settings)
+    item.update(body="Keep all rows together. " * 40, updated_at=iso(world.now))
+    ledger.run(settings=settings)
+    query = "SELECT item, repo, number, demands, level, read_to FROM nousergon.issue_level"
+    assert ledger.ask(query) == [(item["node_id"], "example/a", 1, 40, 5, world.now)]
+    del world.items["a", 1]
+    world.items["b", 9] = {**item, "number": 9, "repository_url": "https://api.github.com/repos/example/b",
+                           "html_url": "https://github.com/example/b/issues/9", "updated_at": iso(world.now)}
+    ledger.run(settings=settings)
+    latest = world.now
+    world.items["b", 9]["body"] = ""
+    ledger.run(hours=-1, settings=settings)
+    assert ledger.ask(query) == [(item["node_id"], "example/b", 9, 40, 5, latest)]
+
+
+def test_a_missing_level_disappears_or_a_bad_date_replaces_it(world: World, ledger: Ledger) -> None:
+    settings = SETTINGS.model_copy(update={"levels_label": REVIEW_LABEL})
+    item = world.add("a", 1)
+    world.label(item, REVIEW_LABEL)
+    ledger.run(settings=settings)
+    assert ledger.ask("SELECT * FROM console.issue_level_day") == [(T0.date(), None, 1, 0)]
+    item.update(body="Keep all rows together.", created_at="2026-12-01")
+    with pytest.raises(ValueError):
+        ledger.run(settings=settings)
+    assert ledger.ask("SELECT demands, level FROM nousergon.issue_level") == [(0, None)]
+    assert len(world.levels) == 1
 
 
 @pytest.mark.parametrize("failure", ["overflow", "pull", "bare list", "missing count", "extra result",
-                                     "missing body", "bad body", "repeated id"])
+                                     "missing body", "bad body", "repeated id", "written after update", "closed before written"])
 def test_a_cut_or_invalid_search_replaces_levels(world: World, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
     settings = SETTINGS.model_copy(update={"levels_label": REVIEW_LABEL})
     world.label(world.add("a", 1), REVIEW_LABEL)
@@ -782,6 +836,11 @@ def test_a_cut_or_invalid_search_replaces_levels(world: World, monkeypatch: pyte
                 del page["items"][0]["body"]
             elif failure == "bad body":
                 page["items"] = [{**world.items["a", 1], "body": False}]
+            elif failure == "written after update":
+                page["items"] = [{**world.items["a", 1], "created_at": iso(T0 + timedelta(days=1))}]
+            elif failure == "closed before written":
+                page["items"] = [{**world.items["a", 1], "state": "closed", "state_reason": "completed",
+                                  "closed_at": iso(T0 - timedelta(days=1))}]
             elif failure == "repeated id":
                 page["total_count"] = 2
                 page["items"].append({**world.items["a", 1], "number": 2, "html_url": "https://github.com/example/a/issues/2"})
