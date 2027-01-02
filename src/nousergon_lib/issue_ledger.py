@@ -71,7 +71,8 @@ the last 24 hours, newest first, as GitHub's search lists them (at most 1,000).
 
 **What closed.** ``settled.json`` lists the organization's issues closed in the last eight days, newest first.
 ``how`` is ``not_planned`` for issues closed as not planned or duplicate and ``completed`` for those closed as
-completed or without a reason. If the search finds more than 1,000 issues, the run fails and the previous file stays.
+completed or without a reason. A search gives at most 1,000 results, so this file, ``levels.json`` and ``live.json``
+are read in parts. If GitHub gives fewer results than it counts, the run fails and the previous files stay.
 
 With ``levels_label``, ``levels.json`` gives the demand count and first-review level of each issue with that
 label updated in the last 28 days. An issue without text has zero demands and a null level.
@@ -108,6 +109,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import itertools
 import json
 import re
 import urllib.error
@@ -825,7 +827,7 @@ def moves(before: Row | None, item_id: str, key: Key, kind: str, track: str | No
     return made
 
 
-#: A search with more results is read in halves. GitHub gives 1,000; the rest is room for what is closed meanwhile.
+#: A search with more results is read in halves. GitHub gives 1,000; the rest is room for what is added meanwhile.
 SEARCH_HALVES = 900
 
 
@@ -841,34 +843,32 @@ class GitHub:
         self.reads += 1
         return self._read(path)
 
-    def pages(self, path: str, *, require_count: bool = False) -> Iterator[Json]:
-        total: object = None
+    def pages(self, path: str) -> Iterator[Json]:
+        search = path.startswith("/search/")
+        counts: list[int] = []
+        seen: set[object] = set()
         given = 0
         while path:
             page, link = self.get(path)
-            if isinstance(page, dict):  # a search, and all of it
-                found = cast("Json", page)
-                # The largest count any page gave: matches that vanish mid-read must not hide a cut.
+            if search:
+                found = _json(page)
                 count = found.get("total_count")
-                if require_count:
-                    if type(count) is not int or not 0 <= count <= 1000 or (total is not None and count != total):
-                        raise ValueError("missing, inconsistent or out-of-range GitHub search count")
-                    total = count
-                else:
-                    total = max(total, count) if isinstance(total, int) and isinstance(count, int) else count or total
+                if type(count) is not int or count < 0:
+                    raise ValueError("GitHub's search answered without a count")
+                counts.append(count)
                 page = found.get("items") if found.get("incomplete_results") is False else None
-            elif require_count:
-                raise ValueError("missing GitHub search result count")
             if not isinstance(page, list):
                 raise TypeError("GitHub answered a list request with something else")
             items = cast("list[Json]", page)
             given += len(items)
+            seen.update(item.get("node_id") for item in items)
             yield from items
             following = re.search(r'<([^>]+)>; rel="next"', link)
             path = following[1] if following else ""
-        # A search gives at most 1,000 results, and says so only by its count.
-        if isinstance(total, int) and (given < total or (require_count and given != total)):
-            raise ValueError(f"GitHub's search gave {given} of its {total} results")
+        # A search gives at most 1,000 results, and says so only by its count. A match that comes or goes meanwhile moves
+        # the others between the pages: one may turn up twice, but none that was there at the start may be missing.
+        if search and (given < max(counts) or len(seen) < counts[0]):
+            raise ValueError(f"GitHub's search gave {given} of its {max(counts)} results, {len(seen)} of them different")
 
     def count(self, query: str) -> int:
         """How many items a search finds, in one request that asks for no items."""
@@ -880,18 +880,21 @@ class GitHub:
             raise TypeError("GitHub answered a count request with something else")
         return total
 
-    def closed(self, query: str, start: datetime, end: datetime) -> Iterator[Json]:
-        """Every item of a search that was closed between two moments, both included.
+    def within(self, query: str, field: str, start: datetime, end: datetime) -> Iterator[Json]:
+        """Every item of a search whose ``field`` (closed, merged or created) is between two moments, both included.
 
         A search gives at most 1,000 results, so a longer time is read in halves.
         """
-        span = f"{start:%Y-%m-%dT%H:%M:%SZ}..{end:%Y-%m-%dT%H:%M:%SZ}"
+        part = f"{query} {field}:{start:%Y-%m-%dT%H:%M:%SZ}..{end:%Y-%m-%dT%H:%M:%SZ}"
         half = timedelta(seconds=(end - start) // timedelta(seconds=2))
-        if half and self.count(f"{query} closed:{span}") > SEARCH_HALVES:
-            yield from self.closed(query, start, start + half)
-            yield from self.closed(query, start + half + timedelta(seconds=1), end)
+        if half and self.count(part) > SEARCH_HALVES:
+            yield from self.within(query, field, start, start + half)
+            yield from self.within(query, field, start + half + timedelta(seconds=1), end)
         else:
-            yield from self.pages(f"/search/issues?q={urllib.parse.quote(f'{query} closed:{span}')}&sort=created&per_page=100")
+            yield from self.search(part)
+
+    def search(self, query: str) -> Iterator[Json]:
+        return self.pages(f"/search/issues?q={urllib.parse.quote(query)}&sort=created&per_page=100")
 
     def one(self, key: Key) -> Thing | None:
         """The issue or pull request, where it is now, or ``None`` when GitHub does not show it."""
@@ -1361,7 +1364,7 @@ def settled(github: GitHub, settings: Settings, now: datetime) -> list[dict[str,
     until = now.replace(microsecond=0)
     since = until - timedelta(days=8)
     rows: dict[str, dict[str, object]] = {}
-    for item in github.closed(f"org:{settings.org} is:issue", since, until):
+    for item in github.within(f"org:{settings.org} is:issue", "closed", since, until):
         one = thing(item)
         if (one.is_pull or item["state"] != "closed" or one.closed is None or one.closed.tzinfo is None
                 or one.closed < since or not one.id.strip()
@@ -1379,35 +1382,42 @@ def levels(github: GitHub, settings: Settings, now: datetime) -> dict[str, dict[
     label = settings.levels_label
     if label is None:
         return None
-    since = (now - timedelta(days=28)).replace(microsecond=0)
-    query = urllib.parse.quote(f'org:{settings.org} is:issue label:"{label}" updated:>={since:%Y-%m-%dT%H:%M:%SZ}')
+    until = now.replace(microsecond=0)
+    since = until - timedelta(days=28)
+    query = f'org:{settings.org} is:issue label:"{label}" updated:>={since:%Y-%m-%dT%H:%M:%SZ}'
     rows: dict[str, dict[str, object]] = {}
     keys: dict[Key, str] = {}
-    for item in github.pages(f"/search/issues?q={query}&sort=created&per_page=100", require_count=True):
+    updated: dict[str, datetime] = {}
+    # Split by the time of creation, which no edit during the read can change.
+    for item in itertools.chain(github.search(f"{query} created:<{since:%Y-%m-%dT%H:%M:%SZ}"),
+                                github.within(query, "created", since, until)):
         body = item.get("body")
         if "body" not in item or (body is not None and not isinstance(body, str)):
             raise ValueError("invalid issue body")
         one = thing(item)
         key = one.key
-        if ("pull_request" in item or item["state"] not in ("open", "closed") or not one.id.strip() or one.id in rows
+        if ("pull_request" in item or item["state"] not in ("open", "closed") or not one.id.strip()
                 or not isinstance(item["updated_at"], str) or one.updated.tzinfo is None or one.updated < since
                 or not isinstance(item["created_at"], str) or one.created.tzinfo is None or one.created > one.updated
                 or (not one.is_open and (one.closed is None or one.closed.tzinfo is None
                                          or not one.created <= one.closed <= one.updated))
                 or label.casefold() not in {name.casefold() for name in one.labels}
-                or type(key.number) is not int or key.number < 1 or key in keys
+                or type(key.number) is not int or key.number < 1 or keys.get(key, one.id) != one.id
                 or not re.fullmatch(r"[\w.-]+/[\w.-]+", key.repo) or not key.repo.startswith(settings.org.lower() + "/")
                 or one.url.lower() != f"https://github.com/{key.repo}/issues/{key.number}"):
             raise ValueError("GitHub's labelled issue search returned an invalid issue")
         landed = _landed_at(one, item)
         keys[key] = one.id
+        if one.id in rows and one.updated < updated[one.id]:
+            continue
+        updated[one.id] = one.updated
         count = issue_level.demands(body or "")
         rows[one.id] = {"repo": key.repo, "number": key.number, "demands": count,
                         "level": issue_level.level_for_count(count) if body and body.strip() else None,
                         "whole": issue_level.whole_reason(body or ""),
                         "written_at": one.created.astimezone(timezone.utc).isoformat(),
                         "landed_at": landed.astimezone(timezone.utc).isoformat() if landed else None}
-    return {item: rows[item] for _, item in sorted(keys.items())}
+    return dict(sorted(rows.items(), key=lambda row: (str(row[1]["repo"]), cast("int", row[1]["number"]))))
 
 
 @dataclass(frozen=True)
@@ -1984,12 +1994,11 @@ def live(github: GitHub, settings: Settings, now: datetime, bucket: str, check_i
     since = (now - timedelta(days=45)).replace(microsecond=0)
     rows: list[_LiveRow] = []
     for repo, releases in deployed.items():
-        query = urllib.parse.quote(f"repo:{repo} is:pr merged:>={since:%Y-%m-%dT%H:%M:%SZ}")
         seen: set[Key] = set()
         answers = {row.merge_sha: row.included for row in previous.values() if row.repo == repo and row.merge_sha}
         failed: set[tuple[str, str]] = set()
         missing = 0
-        for item in github.pages(f"/search/issues?q={query}&per_page=100"):
+        for item in github.within(f"repo:{repo} is:pr", "merged", since, now):
             pull = thing(item)
             key = pull.key
             if key.repo != repo or key in seen:

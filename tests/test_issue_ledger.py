@@ -10,6 +10,7 @@ import urllib.error
 import urllib.parse
 from collections.abc import Iterator
 from contextlib import closing
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from email.message import Message
 from typing import Any, cast
@@ -137,9 +138,10 @@ class World:
             assert "label:ad-hoc" in query and "is:open" in query
             return [item for item in self.items.values() if not item["milestone"] and item["state"] == "open"
                     and "pull_request" not in item and {"name": "ad-hoc"} in item["labels"]]
-        if rated := re.fullmatch(r'org:example is:issue label:"([^"]+)" updated:>=(\S+)', query):
+        if rated := re.fullmatch(r'org:example is:issue label:"([^"]+)" updated:>=(\S+) created:(?:<(\S+)|(\S+)\.\.(\S+))', query):
             return [item for item in self.items.values() if "pull_request" not in item
-                    and {"name": rated[1]} in item["labels"] and item["updated_at"] >= rated[2]]
+                    and {"name": rated[1]} in item["labels"] and item["updated_at"] >= rated[2]
+                    and (item["created_at"] < rated[3] if rated[3] else rated[4] <= item["created_at"] <= rated[5])]
         if closed := re.fullmatch(r"org:example is:issue closed:(\S+)\.\.(\S+)", query):
             return [item for item in self.items.values() if "pull_request" not in item
                     and item["state"] == "closed" and closed[1] <= item["closed_at"] <= closed[2]]
@@ -193,8 +195,11 @@ class World:
             if params.get("per_page") == ["1"]:
                 return {"incomplete_results": self.incomplete or self.incomplete_counts,
                         "total_count": len(self._search(query)), "items": []}, ""
-            items = self._search(query)
-            return {"incomplete_results": self.incomplete, "total_count": len(items), "items": items}, ""
+            items, page = self._search(query), int(params.get("page", ["1"])[0])
+            # GitHub gives the newest first, at most 100 in a page and 1,000 in all.
+            given = sorted(items, key=lambda item: str(item["created_at"]), reverse=True)[:1000][(page - 1) * 100:page * 100]
+            more = f'<{path.split("&page=")[0]}&page={page + 1}>; rel="next"' if page * 100 < min(len(items), 1000) else ""
+            return {"incomplete_results": self.incomplete, "total_count": len(items), "items": given}, more
         if path.startswith("/repos/example/plans/milestones?"):
             return self.milestones, ""
         repo = path.split("/")[3]
@@ -811,7 +816,7 @@ def test_a_missing_level_disappears_or_a_bad_date_replaces_it(world: World, ledg
     assert len(world.levels) == 1
 
 
-@pytest.mark.parametrize("failure", ["overflow", "pull", "bare list", "missing count", "extra result",
+@pytest.mark.parametrize("failure", ["overflow", "pull", "bare list", "missing count", "part count",
                                      "missing body", "bad body", "repeated id", "written after update", "closed before written"])
 def test_a_cut_or_invalid_search_replaces_levels(world: World, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
     settings = SETTINGS.model_copy(update={"levels_label": REVIEW_LABEL})
@@ -821,14 +826,14 @@ def test_a_cut_or_invalid_search_replaces_levels(world: World, monkeypatch: pyte
 
     def api(method: str, path: str, token: str) -> tuple[object, str]:
         page, link = world.api(method, path, token)
-        if "updated:>=" in urllib.parse.unquote(path):
+        if "created:20" in urllib.parse.unquote(path) and not path.endswith("&per_page=1"):
             assert isinstance(page, dict)
             if failure == "bare list":
                 return page["items"], link
             if failure == "overflow":
                 page["total_count"] = 1001
-            elif failure == "extra result":
-                page["total_count"] = 0
+            elif failure == "part count":
+                page["total_count"] = 0.5
             elif failure == "pull":
                 page["items"] = [pull]
             elif failure == "missing body":
@@ -852,6 +857,53 @@ def test_a_cut_or_invalid_search_replaces_levels(world: World, monkeypatch: pyte
     with pytest.raises(ValueError):
         issue_ledger.measure(settings, "issue-ledger", "console", "bucket", False, world.now)
     assert len(world.levels) == 1
+
+
+def labelled(world: World, count: int) -> issue_ledger.Settings:
+    """Issues with the label, one a minute, the first of them older than the 28 days that are read."""
+    for number in range(1, count + 1):
+        world.label(world.add("a", number), REVIEW_LABEL)
+        world.now += timedelta(minutes=1)
+    world.now += timedelta(days=28, minutes=-count // 2)
+    for item in world.items.values():
+        item["updated_at"] = iso(world.now)
+    return SETTINGS.model_copy(update={"levels_label": REVIEW_LABEL})
+
+
+def test_more_labelled_issues_than_a_search_gives_end_the_whole_run(world: World) -> None:
+    settings = labelled(world, 1500)
+    rows = issue_ledger.levels(issue_ledger.GitHub("t", read=lambda path: world.api("GET", path, "t")), settings, world.now)
+    assert rows and [row["number"] for row in rows.values()] == list(range(1, 1501))
+
+
+@pytest.mark.parametrize("change", ["edited", "labelled", "unlabelled", "another order"])
+def test_an_issue_that_changes_between_two_pages_ends_the_run_or_hides_another(world: World, change: str) -> None:
+    settings = labelled(world, 500)
+    late = world.add("b", 1)
+    newest = world.items["a", 500]
+
+    def read(path: str) -> tuple[object, str]:
+        page, link = deepcopy(world.api("GET", path, "t"))
+        if "created:<" in urllib.parse.unquote(path):
+            return page, link
+        if link and "&page=" not in path:  # between the first page and the second
+            if change == "edited":
+                newest["body"] = "Keep all rows together."
+            elif change == "labelled":
+                world.label(late, REVIEW_LABEL)
+            elif change == "unlabelled":
+                world.label(newest, REVIEW_LABEL, on=False)
+        elif change == "another order" and "&page=2" in path:
+            page["items"][0] = newest  # type: ignore[index]
+        return page, link
+
+    github = issue_ledger.GitHub("t", read=read)
+    if change in ("unlabelled", "another order"):
+        with pytest.raises(ValueError, match="of them different"):
+            issue_ledger.levels(github, settings, world.now)
+    else:
+        rows = issue_ledger.levels(github, settings, world.now)
+        assert rows and [row["number"] for row in rows.values()] == list(range(1, 501))
 
 
 def test_a_failed_read_replaces_settled_or_a_reopened_issue_stays(world: World) -> None:
@@ -903,6 +955,18 @@ def test_live_attributes_an_issue_to_the_wrong_repository(world: World) -> None:
 
 
 @mock_aws
+def test_more_merged_pull_requests_than_a_search_gives_end_the_whole_run(world: World) -> None:
+    world.now = datetime.now(timezone.utc) - timedelta(days=4)
+    for number in range(1, 1501):
+        world.close(world.add("a", number, pull=True), merged=True)
+        world.now += timedelta(minutes=3)
+    write_record(key_for("deploy-one"), deployed("1.0.0", world.now))
+    world.comparisons = {f"/repos/example/a/compare/{number:040x}...v1.0.0": "ahead" for number in range(1, 1501)}
+    live_pass(world, with_deploys("one"))
+    assert sorted(row["pull"] for row in world.live[-1]) == list(range(1, 1501))
+
+
+@mock_aws
 def test_a_rollback_resets_the_activation_of_an_unaffected_product(world: World) -> None:
     settings = with_deploys("one", "two")
     first = datetime.now(timezone.utc) - timedelta(days=2)
@@ -933,7 +997,7 @@ def test_a_rollback_resets_the_activation_of_an_unaffected_product(world: World)
     live_pass(world, settings)
     assert world.live[-1][0]["products"][0]["live_since"] == iso(world.now - timedelta(hours=1))
     assert sorted(path for path in world.asked if "/compare/" in path) == sorted(world.comparisons)
-    assert sum("repo:example/a " in urllib.parse.unquote(path) for path in world.asked) == 4
+    assert sum("repo:example/a " in urllib.parse.unquote(path) and not path.endswith("&per_page=1") for path in world.asked) == 4
 
 
 @mock_aws
