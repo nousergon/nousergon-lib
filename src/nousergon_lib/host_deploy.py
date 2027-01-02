@@ -100,7 +100,6 @@ import argparse
 import fnmatch
 import io
 import json
-import os
 import posixpath
 import re
 import shlex
@@ -154,6 +153,7 @@ from nousergon_lib.host_release import (
     reason,
     run_command,
 )
+from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import UNIT_SUCCESS_EXITS
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -1446,10 +1446,10 @@ def _installer_check(python: Path, config: Path, run: Run) -> str | None:
 
 
 def _workflow_token() -> str:
-    token = os.environ.get("GITHUB_TOKEN", "")
-    if not token:
-        raise Refused("deploy.release.versions: GITHUB_TOKEN is not set, and GitHub is asked for the newest release")
-    return token
+    try:
+        return required_env("GITHUB_TOKEN")
+    except RuntimeError as missing:
+        raise Refused(f"deploy.release.versions asks GitHub for the newest release: {missing}") from None
 
 
 def _check_product(
