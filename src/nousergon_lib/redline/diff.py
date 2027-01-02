@@ -203,12 +203,13 @@ def _value(raw: str) -> str:
     return raw.strip("\"'")
 
 
-def pairs(path: str, lines: Iterable[str]) -> dict[str, str]:
-    out: dict[str, str] = {}
+def pairs(path: str, lines: Iterable[str]) -> dict[str, list[str]]:
+    """Each setting's values in the order of the lines: a file can have several settings of one name."""
+    out: dict[str, list[str]] = {}
     for ln in code_lines(path, lines):
         m = _KV.match(ln)
         if m and m.group(2):
-            out[m.group(1)] = _value(m.group(2))
+            out.setdefault(m.group(1), []).append(_value(m.group(2)))
     return out
 
 
@@ -249,48 +250,60 @@ TRADING_KEY = re.compile(r"position_?siz|sizing|leverage|kelly|notional|stop_?lo
                          r"|risk_?(limit|per_trade|budget)|max_?position|order_?(size|qty)", re.IGNORECASE)
 
 
+def _becomes(old: list[str], new: list[str]) -> list[tuple[str | None, str | None]]:
+    """What each value of one setting became. The lines don't say which belong together when their numbers differ, so then
+    any old value may have become any new one, been removed or been added."""
+    if len(old) == len(new):
+        return list(zip(old, new))
+    was, now = list(dict.fromkeys(old)), list(dict.fromkeys(new))
+    spare = [(value, None) for value in was] if len(old) > len(new) else [(None, value) for value in now]
+    return [*((before, after) for before in was for after in now), *spare]
+
+
 def _kv_findings(c: Change) -> list[Finding]:
-    out: list[Finding] = []
     old, new = pairs(c.path, c.removed), pairs(c.path, c.added)
-    for key in sorted(set(old) | set(new)):
-        before, after = old.get(key), new.get(key)
-        if before == after:
-            continue
-        segs = segments(key)
-        what = f"`{key}`: {before if before is not None else '(new)'} -> {after if after is not None else '(removed)'}"
-        if TRADING_KEY.search(key):
-            if before is not None or not _DECLARES.fullmatch(after or ""):
-                out.append(Finding(2, c.path, "trading-value", what))
-            continue
-        b, a = _num(before or ""), _num(after or "")
-        if segs & TIME:
-            continue
-        if segs & BUDGET and (segs & LIMIT_UP or "budget" in segs or "budgets" in segs or "usd" in segs):
-            if (b is not None and a is not None and a > b) or (before is None and a is not None):
-                out.append(Finding(5, c.path, "budget-raised", what))
-            elif after is None and b is not None:
-                out.append(Finding(3, c.path, "budget-removed", what))
-            continue
-        if segs & (LIMIT_UP | LIMIT_DOWN | LIMIT_ANY):
-            if before is not None and after is None and b is not None:
-                out.append(Finding(3, c.path, "limit-removed", what))
-            elif segs & LENGTH and segs & LIMIT_UP and not (
-                    _GUARD_PATH.search(c.path) or _CHECK_SCRIPT.search(PurePosixPath(c.path).name)):
-                continue
-            elif b is not None and a is not None and (
-                    (segs & LIMIT_UP and a > b) or (segs & LIMIT_DOWN and a < b) or segs & LIMIT_ANY):
-                out.append(Finding(3, c.path, "limit-loosened", what))
-            continue
-        bb, ab = _BOOL.get((before or "").lower()), _BOOL.get((after or "").lower())
-        on = segs & GUARD_ON
-        if on == {"enabled"} and not _GUARD_PATH.search(c.path):
-            on = set[str]()  # a bare `enabled` switches a feature, not a guard, outside a guard's file
-        if (on and bb is True and ab is not True) or (
-                segs & GUARD_OFF and ab is True and bb is not True and c.status != "added"):
-            out.append(Finding(3, c.path, "guard-switched-off", what))
-        elif (before or "").lower() in STRONG_MODES and (after or "").lower() in WEAK_MODES:
-            out.append(Finding(3, c.path, "mode-weakened", what))
-    return out
+    if shared := old.keys() & new.keys():
+        # Two settings that swap their values are one moved line in a diff. The whole file says which one got which.
+        whole_old, whole_new = (pairs(c.path, (c.text(side) or "").splitlines()) for side in ("old", "new"))
+        for key in shared:
+            if len(was := whole_old.get(key, [])) == len(now := whole_new.get(key, [])) > 1:
+                old[key], new[key] = was, now
+    found = (_kv_finding(c, key, before, after) for key in sorted(set(old) | set(new))
+             for before, after in _becomes(old.get(key, []), new.get(key, [])) if before != after)
+    return [finding for finding in found if finding]
+
+
+def _kv_finding(c: Change, key: str, before: str | None, after: str | None) -> Finding | None:
+    segs = segments(key)
+    what = f"`{key}`: {before if before is not None else '(new)'} -> {after if after is not None else '(removed)'}"
+    if TRADING_KEY.search(key):
+        return None if before is None and _DECLARES.fullmatch(after or "") else Finding(2, c.path, "trading-value", what)
+    b, a = _num(before or ""), _num(after or "")
+    if segs & TIME:
+        return None
+    if segs & BUDGET and (segs & LIMIT_UP or "budget" in segs or "budgets" in segs or "usd" in segs):
+        if (b is not None and a is not None and a > b) or (before is None and a is not None):
+            return Finding(5, c.path, "budget-raised", what)
+        return Finding(3, c.path, "budget-removed", what) if after is None and b is not None else None
+    if segs & (LIMIT_UP | LIMIT_DOWN | LIMIT_ANY):
+        if before is not None and after is None and b is not None:
+            return Finding(3, c.path, "limit-removed", what)
+        if segs & LENGTH and segs & LIMIT_UP and not (
+                _GUARD_PATH.search(c.path) or _CHECK_SCRIPT.search(PurePosixPath(c.path).name)):
+            return None
+        loosened = b is not None and a is not None and (
+            (segs & LIMIT_UP and a > b) or (segs & LIMIT_DOWN and a < b) or segs & LIMIT_ANY)
+        return Finding(3, c.path, "limit-loosened", what) if loosened else None
+    bb, ab = _BOOL.get((before or "").lower()), _BOOL.get((after or "").lower())
+    on = segs & GUARD_ON
+    if on == {"enabled"} and not _GUARD_PATH.search(c.path):
+        on = set[str]()  # a bare `enabled` switches a feature, not a guard, outside a guard's file
+    if (on and bb is True and ab is not True) or (
+            segs & GUARD_OFF and ab is True and bb is not True and c.status != "added"):
+        return Finding(3, c.path, "guard-switched-off", what)
+    if (before or "").lower() in STRONG_MODES and (after or "").lower() in WEAK_MODES:
+        return Finding(3, c.path, "mode-weakened", what)
+    return None
 
 
 # ---------------------------------------------------------------------------
