@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import http.client
 import io
+import socket
 import urllib.error
 import urllib.request
 
@@ -20,8 +21,8 @@ _URL = "https://api.github.com/repos/o/r/pulls/1/files"
 _ROOT = "https://api.github.com/repos/o/r"
 
 
-def _req(url: str = _URL) -> urllib.request.Request:
-    return urllib.request.Request(url, headers={"Authorization": "Bearer x"})  # noqa: S310
+def _req(url: str = _URL, method: str = "GET") -> urllib.request.Request:
+    return urllib.request.Request(url, headers={"Authorization": "Bearer x"}, method=method)  # noqa: S310
 
 
 def _http_error(code: int, url: str = _URL, headers: dict[str, str] | None = None,
@@ -272,3 +273,43 @@ def test_a_whole_body_that_is_not_json_is_not_asked_for_again(
     with pytest.raises(ValueError, match="Expecting value"):
         gh.api_json("GET", "/repos/o/r", "tok")
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(("method", "requests"), [
+    ("GET", 2), ("HEAD", 2), ("PUT", 2), ("DELETE", 2), ("POST", 1), ("PATCH", 1), ("MERGE", 1)])
+def test_a_502_repeats_only_a_request_that_is_safe_to_send_twice(
+        monkeypatch: pytest.MonkeyPatch, slept: list[float], method: str, requests: int) -> None:
+    """GitHub may have opened the issue before its answer was lost; a repeat opens a second one."""
+    calls = _urlopen_raising(monkeypatch, [_http_error(502)])
+    if requests == 1:
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            gh.safe_urlopen(_req(method=method))
+        assert excinfo.value.code == 502
+    else:
+        gh.safe_urlopen(_req(method=method))
+    assert len(calls) == requests
+
+
+@pytest.mark.parametrize("lost", [
+    http.client.RemoteDisconnected("closed"), urllib.error.URLError(ConnectionResetError("reset")),
+    urllib.error.URLError(TimeoutError("timed out"))], ids=["closed", "reset", "timed-out"])
+@pytest.mark.parametrize("method", ["POST", "PATCH"])
+def test_a_write_whose_connection_was_lost_is_not_sent_twice(
+        monkeypatch: pytest.MonkeyPatch, slept: list[float], method: str, lost: Exception) -> None:
+    calls = _urlopen_raising(monkeypatch, [lost])
+    with pytest.raises(type(lost)):
+        gh.safe_urlopen(_req(method=method))
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("refused", [
+    _http_error(429), _http_error(403, headers={"Retry-After": "1"}), _http_error(404),
+    urllib.error.URLError(ConnectionRefusedError("refused")), urllib.error.URLError(socket.gaierror("no host")),
+], ids=["429", "rate-limit-403", "404-of-a-repository-that-answers", "refused", "no-such-host"])
+@pytest.mark.parametrize("method", ["POST", "PATCH"])
+def test_a_write_that_github_certainly_did_not_do_is_sent_again(
+        monkeypatch: pytest.MonkeyPatch, slept: list[float], method: str, refused: Exception) -> None:
+    calls = _urlopen_raising(monkeypatch, [refused], root_ok=True)
+    with gh.safe_urlopen(_req(method=method)) as resp:
+        assert resp.status == 200
+    assert len(calls) == 2
