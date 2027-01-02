@@ -885,6 +885,18 @@ def test_issue_edit_applies_state_and_text_in_one_patch(issue, options, body, ch
     assert writes == [("PATCH", f"{ISSUES}/7", changes)]
 
 
+def test_issue_edit_state_transitions_and_pull_request_number(issue):
+    result, writes = issue("issue-edit", "--number=7", "--state=closed", "--reason=not_planned")
+    assert (result["outcome"], writes) == (
+        "ok", [("PATCH", f"{ISSUES}/7", {"state": "closed", "state_reason": "not_planned"})])
+    result, writes = issue("issue-edit", "--number=7", "--state=open")
+    assert result["outcome"] == "ok"
+    assert writes[-1] == ("PATCH", f"{ISSUES}/7", {"state": "open"})
+    before = len(writes)
+    result, writes = issue("issue-edit", "--number=9", "--state=closed")
+    assert (result["outcome"], result["reason"], len(writes)) == ("refused", "input", before)
+
+
 @pytest.mark.parametrize(("command", "options", "body", "reason"), [
     ("issue-edit", ["--number=9", "--state=closed", "--milestone=New"], BODY, "input"),
     ("issue-edit", ["--number=7", "--reason=not_planned", "--milestone=New"], BODY, "input"),
