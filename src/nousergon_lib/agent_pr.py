@@ -934,9 +934,16 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
 # ── command line ─────────────────────────────────────────────────────────────
 
 
+def _ask_label(value: str) -> AskLabel:
+    """Only this label: with any other one a writer could free its own change from the review."""
+    if value != ASK_LABEL:
+        # argparse would print a refused choice, and it may be a secret that stands in the wrong place.
+        raise argparse.ArgumentTypeError(f"only {ASK_LABEL} can be given")
+    return ASK_LABEL
+
+
 def open_arguments(parser: argparse.ArgumentParser) -> None:
-    # Only this label: with any other one a writer could free its own change from the review.
-    parser.add_argument("--label", choices=get_args(AskLabel), help="the pull request waits for the owner")
+    parser.add_argument("--label", type=_ask_label, metavar=ASK_LABEL, help="the pull request waits for the owner")
 
 
 def review_arguments(parser: argparse.ArgumentParser) -> None:

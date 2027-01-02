@@ -298,6 +298,16 @@ def test_a_merge_takes_its_date_from_a_body_without_its_step(github: Replies) ->
         (DECIDE, "Orders.", "2026-07-01T00:00:00-07:00"), (SAY, None, None)]
 
 
+@pytest.mark.parametrize("linked", [False, True])
+def test_a_step_that_is_too_long_postpones_a_merge_that_is_ready(github: Replies, linked: bool) -> None:
+    body = f"Your step: {'a' * 301}\nDue: 2026-07-01"
+    github[PULL]["body"] = "Closes #5" if linked else body
+    add_issue(github, 5, body)
+    now = datetime(2026, 1, 2, 8, tzinfo=UTC)
+    result, = pull_asks.measure("acme", "ask:merge", "reviewer", BUCKET, "pull-asks", True, now)
+    assert result.detail == "1 ready; 1 without a sentence for the owner: widgets#1 (too long)"
+
+
 def test_an_ask_of_a_later_day_is_lost_or_looks_due(github: Replies) -> None:
     github["/search/issues"] = []
     add_issue(github, 7)

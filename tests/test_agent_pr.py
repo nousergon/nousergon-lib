@@ -522,9 +522,12 @@ def test_a_pull_request_asks_the_owner_without_a_step_or_loses_its_label(case, t
     assert ASK not in case.github.writes[2:]
 
 
-def test_a_writer_frees_its_own_change_from_the_review(case):
-    with pytest.raises(SystemExit):
-        case.run("open", label="complexity:low")
+def test_a_writer_frees_its_own_change_from_the_review_or_reads_a_secret_in_the_log(case, capsys):
+    for label in ("complexity:low", "ZQ-secret"):
+        with pytest.raises(SystemExit):
+            case.run("open", label=label)
+        said = capsys.readouterr()
+        assert label not in said.out + said.err
     assert case.github.writes == []
 
 

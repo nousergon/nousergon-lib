@@ -405,12 +405,14 @@ def _grade(get: Get, repo: str, number: int, label: str, reviewer: str, today: d
         return "missing review"
     body = _plain(pull.body)
     text = _merge_body(get, body, repo)
+    said = _said(text)
     return {
         "kind": "merge", "item": _item(repo, number), "url": pull.html_url, "title": pull.title,
-        **_said(text), "link": None,
+        **said, "link": None,
         "why": _why(body), "step": "command" if failed else "button",
         "command": _command(repo, number, sha, failed), "since": _since(get, repo, number, label),
-        "starts": _starts(_line(DUE, text), today), "done": None,
+        # A text without a usable step gives no day either, or a merge that is ready would wait without a word.
+        "starts": _starts(_line(DUE, text) if said["say"] else None, today), "done": None,
     }
 
 
