@@ -2063,6 +2063,17 @@ def test_a_failed_version_is_not_started_again_until_there_is_a_newer_one(
     assert deploy_once(host, tmp_path) == "ok" and running_version(host) == "1.3"
 
 
+def test_a_newer_release_that_does_not_install_keeps_the_running_one_from_being_repaired(
+    host: Host, releases: Releases, tmp_path: Path
+) -> None:
+    _ = releases.publish("1.1", 1)
+    assert deploy_once(host, tmp_path) == "ok"
+    (host.units / TIMER).unlink()
+    _ = releases.publish("1.2", 2, assets=[{"name": "example.lock", "digest": f"sha256:{'0' * 64}"}])
+    assert deploy_once(host, tmp_path) == "the lock does not match the pinned lock_sha256"
+    assert (host.units / TIMER).is_symlink() and running_version(host) == "1.1"
+
+
 @pytest.mark.parametrize(("change", "refusal"), [
     ({"immutable": False}, "release_can_be_altered"),
     ({"assets": [{"name": "example.lock", "digest": f"sha256:{'0' * 64}"}]}, "the lock does not match the pinned lock_sha256"),
@@ -2090,6 +2101,15 @@ def test_a_release_line_that_says_two_things_or_nothing_is_refused(
         host_deploy.choose(host.write(tmp_path / "product"), None, lambda: "read-token")
 
 
+def test_a_host_that_chooses_a_version_cannot_compare_it_without_the_packages_name(
+    host: Host, releases: Releases, tmp_path: Path
+) -> None:
+    _ = releases.publish("1.1", 1)
+    host.block |= {"package": "", "release_url_template": "https://github.com/nousergon/example/releases/download/v{version}/{asset}"}
+    with pytest.raises(host_release.Refused, match="needs package, lock_asset and credentials"):
+        host_deploy.choose(host.write(tmp_path / "product"), None, lambda: "read-token")
+
+
 def test_a_configuration_repository_is_checked_with_the_release_that_its_host_would_take(
     repository: Repository, releases: Releases, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2102,3 +2122,24 @@ def test_a_configuration_repository_is_checked_with_the_release_that_its_host_wo
     monkeypatch.setenv("GITHUB_TOKEN", "read-token")
     assert repository.check() == 0, capsys.readouterr().err
     assert '"version"' not in (repository.root / "example/config.yaml").read_text()  # only its copy is changed
+
+
+def test_a_product_that_moves_from_a_version_to_a_pattern_is_checked_with_an_older_release_than_its_host_keeps(
+    repository: Repository, releases: Releases, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(host_deploy, "app_signing_works", lambda: None)
+    monkeypatch.setenv("GITHUB_TOKEN", "read-token")
+    _, _ = releases.publish("0.9", 1), releases.publish("1.0", 13)  # the next period's
+    repository.host.block["release"] = {"version": "1.0", "lock_sha256": hashlib.sha256(b"v1.0").hexdigest()}
+    _ = repository.host.write(repository.root / "example")
+    assert repository.check() == 0, capsys.readouterr().err
+    _ = repository.git("commit", "--quiet", "-m", "base")
+    repository.host.block["release"] = {"versions": "*"}
+    _ = repository.host.write(repository.root / "example")
+    built: list[str] = []
+    monkeypatch.setattr(host_release, "download", lambda url: built.append(url) or url.split("/")[-2].encode())
+    assert repository.check("--since", "HEAD") == 0, capsys.readouterr().err
+    assert {url.split("/")[-2] for url in built} == {"v1.0"}
+    del releases.listed[0]
+    assert repository.check("--since", "HEAD") == 1
+    assert "running_release_not_published_and_none_newer" in capsys.readouterr().err

@@ -1626,35 +1626,44 @@ class Deployer:
             unfinished = Activation.read(root)
         current = linked(root / "current")
         incomplete = unsettled(unfinished, problem)
+
+        def stay(why: str) -> tuple[str, str]:
+            """The head can't run, so the release that runs is looked after."""
+            if current and not unfinished and (problem := self.tend(current)):
+                return "error", f"{why}; {short(current.name)} could not be reinstalled: {problem}"
+            return "error", f"{why}{incomplete}"
+
         try:
             head, choice = self.choose(head)
-        except Exception as failure:  # the release that runs is still looked after
-            if current and not unfinished and (problem := self.tend(current)):
-                incomplete = f"; {short(current.name)} could not be reinstalled: {problem}"
-            return "error", f"{reason(failure)}{incomplete}"
+        except Exception as failure:
+            return stay(reason(failure))
         release = root / "releases" / head
         held, deferred = self.held(release), self.deferred(release).exists()
         if held or deferred:
             self.log("release", "deferred" if deferred else "held", release=head)
-            if current and not unfinished and (problem := self.tend(current)):
-                incomplete = f"; {short(current.name)} could not be reinstalled: {problem}"
             if held:
-                return "error", f"{short(head)} held after a failed activation{incomplete}"
+                return stay(f"{short(head)} held after a failed activation")
             detail = f"{short(head)} deferred after a host fault"
             key = f"deferred_after_host_fault:{head}"
             self.findings.append({"code": "deferred_after_host_fault", "key": key, "detail": detail})
             self.notify("deferred_after_host_fault", head, f"{detail}; push a newer commit or set the record aside")
-            return "error", f"{detail}{incomplete}"
+            return stay(detail)
         if unfinished and unfinished.target == release:
             failed = "could not be reinstalled" if unfinished.origin == release else "failed activation"
             return "error", f"{short(head)} {failed}{incomplete}"
         if current != release or unfinished:
-            if not release.exists():
-                self.build(release, choice)
-            self.refuse_foreign(release)
-            self.qualify(release)
-            if not self.admitted(release):
-                return "error", f"{short(head)} refused by its preflight{incomplete}"
+            try:
+                if not release.exists():
+                    self.build(release, choice)
+                self.refuse_foreign(release)
+                self.qualify(release)
+                admitted = self.admitted(release)
+            except Exception as failure:
+                if current and not unfinished and (problem := self.tend(current)):
+                    raise Refused(f"{reason(failure)}; {short(current.name)} could not be reinstalled: {problem}") from failure
+                raise
+            if not admitted:
+                return stay(f"{short(head)} refused by its preflight")
             # A superseding record keeps the replaced record's origin, prior and evidence: the
             # predecessor survives a second failure, and a host known faulty is not observed again.
             record = Activation(

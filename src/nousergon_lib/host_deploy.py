@@ -61,7 +61,8 @@ Sections of the file other than `deploy` belong to the product and are not read.
 `--config SETTINGS check-repository` checks a configuration repository whole, before a merge:
 `RepositorySettings` is its settings file, at the root. It builds each product as its host will, in a
 temporary directory and from the tracked files: lock, digest, install, render, `check`, deploy alarm.
-Where the release names `versions`, that is the newest one of the period, asked with `GITHUB_TOKEN`.
+Where the release names `versions`, that is the newest one of the period, asked with `GITHUB_TOKEN`. With `--since`
+the version that the file named there counts as the running one, as it does on the host: a newer one stays.
 A product that is not staged has an alarm: its own `deploy-alarm.json`, or else the settings' `deploy_alarm`,
 one file with `{product}` in it. What creates the alarms must choose the same way.
 A product is a folder with a `config.yaml`, so that name is kept for products. What its deploy
@@ -486,8 +487,8 @@ class Deploy(LockSource):
             raise ValueError("reload requires health.report: it names the release a worker took")
         if self.qualify_changes > len(self.qualify):
             raise ValueError("qualify_changes counts more commands than qualify has")
-        if self.release.versions is not None and not (self.lock_asset and self.credentials):
-            raise ValueError("release.versions needs lock_asset and credentials")
+        if self.release.versions is not None and not (self.package and self.lock_asset and self.credentials):
+            raise ValueError("release.versions needs package, lock_asset and credentials")
         if (self.preflight is None) != (self.preflight_timeout_seconds is None):
             raise ValueError("preflight and preflight_timeout_seconds are set together")
         for number, unit in enumerate(self.enable):
@@ -695,14 +696,14 @@ def _filled(argv: Sequence[str], values: Mapping[str, Path]) -> list[str]:
 
 def choose(config: Path, current: Path | None, token: Callable[[], str]) -> Choice | None:
     """Where the file leaves the version to the host: the one to install. `current` is the same file of the release that
-    runs. It writes nothing."""
+    runs, or of the commit before. It writes nothing."""
     block = load(config, other_release=True)
     release = block.release
     if release.versions is None:
         return None
     if release.version:
         raise Refused("deploy.release names a version and versions: remove one")
-    running = load(current, other_release=True).release.version if current else None
+    running = load(current, other_release=True).release.version or None if current else None
     credential = token()
 
     def get(path: str) -> object:
@@ -1323,6 +1324,13 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
 
         def product(folder: Path) -> tuple[list[str], Path] | None | Exception:
             try:
+                before = None
+                if since is not None:
+                    with suppress(CommandFailed):  # a new product
+                        text = run_command(["git", "-C", str(repository), "show", f"{since}:{folder.as_posix()}/config.yaml"])
+                        before = root / "before" / folder / "config.yaml"
+                        before.parent.mkdir(parents=True)
+                        _ = before.write_text(text, encoding="utf-8")
                 return _check_product(
                     root,
                     folder / "config.yaml",
@@ -1332,6 +1340,7 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
                     allowed=_covering_key(str(folder), settings.retired_uses) is not None,
                     found=product_uses,
                     shared_alarm=settings.deploy_alarm,
+                    before=before,
                 )
             except Exception as failure:  # the other products are still checked
                 return failure
@@ -1453,6 +1462,7 @@ def _check_product(
     allowed: bool = False,
     found: set[str] | None = None,
     shared_alarm: Path | None = None,
+    before: Path | None = None,
 ) -> tuple[list[str], Path] | None:
     """The rendered unit names and release Python for `<root>/source/<file>`. None when the product is staged
     and waits for its first release. Raises when anything is wrong."""
@@ -1463,7 +1473,7 @@ def _check_product(
     if block.source.config != file:
         raise Refused("deploy.source.config names another file than this one")
     named = config
-    if choice := choose(config, None, _workflow_token):
+    if choice := choose(config, before, _workflow_token):
         named = root / "named" / file
         named.parent.mkdir(parents=True)
         _ = named.write_text(choice.text, encoding="utf-8")
