@@ -46,6 +46,7 @@ from nousergon_lib.costs.ledger.store import (
     Statements,
     atomic_write,
 )
+from nousergon_lib.costs.ledger.trust import grade_sum, health
 from nousergon_lib.costs.ledger.usage import Reading, collect_usage, plan_rows, usage_row, usage_rows, usage_values
 from nousergon_lib.costs.ledger.window import write_window
 from nousergon_lib.pg_schema import create_schema
@@ -2326,6 +2327,67 @@ def test_an_aws_service_that_left_a_fresh_billing_export_is_not_stale() -> None:
         "aws:Example Stream": (False, "2026-03-09"),
         "aws:Example Compute": (False, "2026-03-09"),
     }
+
+
+def _export(s3: FakeS3, last: int, *names: str) -> None:
+    """March so far: 1.0 a day for a service, its days shared by ``names`` in turn, and 2.0 for another one."""
+    rows = [cur_row(date(2026, 3, n), 1.0, names[n % len(names)]) for n in range(1, last + 1)]
+    rows += [cur_row(date(2026, 3, n), 2.0, "Example Compute") for n in range(1, last + 1)]
+    s3.add(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-03/part-0.parquet", parquet(rows))
+
+
+@pytest.mark.parametrize("old", ["Old", "Example Commitment"])  # without a budget, and with one
+def test_an_aws_service_with_a_new_name_counts_twice(world: tuple[FakeS3, FakeDb, Path], old: str) -> None:
+    s3, db, tmp = world
+
+    def shown(last: int, *names: str, hour: int = 0) -> tuple[object, ...]:
+        _export(s3, last, *names)
+        now = datetime(2026, 3, last, hour, 12, tzinfo=UTC)
+        run(ledger(tmp, s3, db, now))
+        table = s3.json("ops/checks/ledger/shadow/table.json")
+        rows = {r["line_id"]: r for r in table["rows"]}
+        subtotal = rows[AWS_SUBTOTAL_ID]
+        assert subtotal["gross_mtd_usd"] == subtotal["mtd_usd"] == 3.0 * last
+        assert next(r for r in table["providers"] if r["key"] == "aws")["mtd_usd"] == 3.0 * last
+        health = s3.json("ops/checks/ledger/shadow/health.json")
+        check = next(c for c in health["checks"] if c["check"] == "aws-sum")
+        assert check["result"] == "pass" and health["stale_sources"] == 0, check
+        # Nor in the days before, also those on which nothing ran.
+        assert subtotal["mtd_trend"] == {f"2026-03-{n:02d}": 3.0 * n for n in range(1, last + 1)}
+        state = LedgerState.load(tmp / settings().state_file)
+        run(ledger(tmp, s3, db, now + timedelta(minutes=5)))
+        assert LedgerState.load(tmp / settings().state_file).costs == state.costs  # nothing new to write
+        return tuple(rows[f"aws:{one}"]["mtd_usd"] if f"aws:{one}" in rows else None for one in (old, "New"))
+
+    assert shown(10, old) == (10.0, None)
+    assert shown(10, "New", hour=6) == (0.0, 10.0)  # both names on one day
+    assert shown(11, "New") == (0.0, 11.0)
+    assert shown(14, "New") == (0.0, 14.0)
+    assert shown(17, old) == (17.0, 0.0)
+    assert shown(20, old, "New") == (10.0, 10.0)  # both names in one export
+    shown(21, "New")
+    april = datetime(2026, 4, 2, 0, 12, tzinfo=UTC)
+    run(ledger(tmp, s3, db, april))
+    lines = s3.json("ops/checks/ledger/shadow/monthly/2026-03.json")["lines"]
+    assert sum(r["mtd_usd"] for r in lines.values() if r["provider"] == "aws") == 63.0
+
+
+def test_a_missing_export_sets_the_stored_aws_lines_to_zero(world: tuple[FakeS3, FakeDb, Path]) -> None:
+    s3, db, tmp = world
+    run(ledger(tmp, s3, db))
+    del s3.objects[(CUR_BUCKET, f"{CUR_PREFIX}BILLING_PERIOD=2026-03/part-0.parquet")]
+    run(ledger(tmp, s3, db, IN_WINDOW + timedelta(minutes=5)))
+    rows = {r["line_id"]: r for r in s3.json("ops/checks/ledger/shadow/table.json")["rows"]}
+    assert rows["aws:Example Compute"]["mtd_usd"] == 29.5
+
+
+@pytest.mark.parametrize(("billed", "result"), [(12.0, "pass"), (12.02, "fail"), (11.98, "fail")])
+def test_lines_that_do_not_add_up_to_their_export_pass_unnoticed(billed: float, result: str) -> None:
+    rows = page_rows(_aws_days("aws:Example Compute", 9, 12.0), "2026-03", today=date(2026, 3, 10))
+    (check,) = grade_sum(rows, {"totals": {"mtd_usd": 99.0}, "services": [{"key": "Example Compute", "mtd_usd": billed}]})
+    assert check.result == result and "$12.00" in check.why and f"${billed:.2f}" in check.why
+    h = health(cast("list[dict[str, object]]", rows), [check], "", {}, IN_WINDOW)
+    assert ("reconciliation-failed" in cast("list[str]", h["conditions"])) == (result == "fail")
 
 
 def test_aws_lines_take_an_old_export_cutoff_even_when_their_own_rows_run_later() -> None:

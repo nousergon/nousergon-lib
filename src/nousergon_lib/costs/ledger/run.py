@@ -60,6 +60,7 @@ from nousergon_lib.costs.ledger.lines import (
     aws_export_through,
     backfill_rows,
     lines_from,
+    num,
     provider_backfill,
     providers_through,
     reading_rows,
@@ -72,9 +73,11 @@ from nousergon_lib.costs.ledger.page import artifact, is_stale, page_rows
 from nousergon_lib.costs.ledger.store import (
     COLUMNS,
     DAY,
+    LABEL,
     LINE,
     MONTH_FIELDS,
     MTD,
+    PROVIDER,
     Connection,
     LedgerState,
     RowKey,
@@ -91,6 +94,7 @@ from nousergon_lib.costs.ledger.trust import (
     Check,
     MetricsClient,
     Reference,
+    grade_sum,
     health,
     read_aws_reference,
     reconcile,
@@ -193,6 +197,8 @@ def collect_month(
     keys = ("line_id", "day")
     _ = buffer(stored, pending, [r for r in state.costs if r[0] == period], COLUMNS, MONTH_FIELDS, keys)
     raw = lines_from(doc, day, config.providers, providers_through(doc, monitor))
+    gone = gone_lines(list(stored.values()), doc, raw)
+    raw += gone
     seen = {ln.line_id for ln in raw}
     metered = [
         (ln, at) for ln, at in spend_document_lines(spend_document, period, config.providers) if ln.line_id not in seen
@@ -200,10 +206,17 @@ def collect_month(
     # Fill earlier days first, so a line's forecast already has its history on the ledger's first run.
     # A filled day never replaces a stored one; a provider's snapshot is read only for a day a line lacks.
     held = {(str(r[LINE]), cast(date, r[DAY])) for r in stored.values()}
+    # Each export names every service, so an AWS line that a stored day lacks had nothing that day: its cost
+    # may stand there under the name it had then. Any other day is filled whole, with a gone line at $0.
+    aws_days = {cast(date, r[DAY]) for r in stored.values() if r[PROVIDER] == "aws"}
+    held |= {(ln.line_id, d) for ln in raw if ln.provider == "aws" for d in aws_days}
     providers = [ln for ln in raw if ln.provider != "aws"]
     snapshots: dict[date, Mapping[str, float]] = {}
+    filled = aws_backfill(doc) | {ln.line_id: [] for ln in gone}
     d = day.replace(day=1)
     while d < day:
+        for ln in gone:
+            filled[ln.line_id].append((d, 0.0))
         if any((ln.line_id, d) not in held for ln in providers):
             snap = ledger.provider_day(d)
             if snap is not None:
@@ -213,7 +226,7 @@ def collect_month(
     _ = buffer(
         stored,
         pending,
-        backfill_rows(every, period, aws_backfill(doc), snapshots, held, day, now),
+        backfill_rows(every, period, filled, snapshots, held, day, now),
         COLUMNS,
         MONTH_FIELDS,
         keys,
@@ -241,6 +254,35 @@ def collect_month(
         on = at.astimezone(UTC).date()
         _ = buffer(stored, pending, reading_rows([forecast(ln, on)], period, on, at, now), COLUMNS, MONTH_FIELDS, keys)
     state.period, state.month, state.costs = period, list(stored.values()), list(pending.values())
+
+
+def gone_lines(stored: Sequence[Values], doc: Mapping[str, object], named: Sequence[Line]) -> list[Line]:
+    """Each AWS line that the month has stored and its billing document doesn't name, at $0.
+
+    The export holds the whole month so far, so it has such a line's cost under another name now. A
+    document without totals is a missing source and says nothing about any line. It names every service
+    with a budget, so a gone line has none."""
+    totals = doc.get("totals")
+    if not isinstance(totals, Mapping):
+        return []
+    days = num(cast(Mapping[str, object], totals).get("complete_days"))
+    seen = {ln.line_id for ln in named}
+    labels = {str(r[LINE]): str(r[LABEL]) for r in stored if r[PROVIDER] == "aws" and r[LINE] not in seen}
+    return [
+        Line(
+            line_id,
+            "aws",
+            label,
+            None,
+            0.0,
+            0.0,
+            None if days is None else int(days),
+            aws_export_through(doc),
+            0.0,
+            0.0,
+        )
+        for line_id, label in sorted(labels.items())
+    ]
 
 
 def usage_readings(ledger: Ledger) -> list[Reading]:
@@ -380,6 +422,7 @@ def _publish(
         missing,
         aws_through=aws_export_through(doc),
     )
+    checks = [*checks, *grade_sum(rows, doc)]
     usage = usage_rows(state.weeks, now, config.usage) if config.usage is not None else []
     source = f"local ledger view of {config.cost_relation}, {config.usage_relation}"
     ledger.put(config.table_key, artifact(rows, usage, doc, now, source))
