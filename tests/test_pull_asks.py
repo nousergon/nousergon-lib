@@ -130,14 +130,14 @@ def test_an_approval_of_an_older_version_counts_as_a_review(github: Replies) -> 
 def test_the_owner_gets_a_button_that_github_refuses(github: Replies) -> None:
     github[RUNS] = [ran(1, "success"), ran(123, "failure", "principles")]
     github[PULL]["mergeable_state"] = "blocked"
-    github[PULL]["body"] = "Intro\r\n## Why\r\nThis helps.\r\n\r\nMore.\r\n## How\r\n" + MERGE + "\r\nMerge: Brian red line 3"
+    github[PULL]["body"] = "Intro\r\n## Why\r\nThis helps.\r\n\r\nMore.\r\n## How\r\n" + MERGE
     assert pull_asks.main(ARGS) == 0
     command = (f"gh pr comment 1 --repo acme/widgets --body 'approve {SHA}' && gh run rerun 123 --repo acme/widgets --failed"
                " && gh run watch 123 --repo acme/widgets --exit-status"
                f" && gh pr merge 1 --repo acme/widgets --match-head-commit {SHA}")
     assert published("rows")["rows"] == [
         {"kind": "merge", "item": "widgets#1", "url": f"{URL}/pull/1", "title": "Change", "say": SAY, "holds": None, "link": None,
-         "why": "This helps.\n\nMore.", "red_line": 3, "step": "command", "command": command, "since": SINCE,
+         "why": "This helps.\n\nMore.", "step": "command", "command": command, "since": SINCE,
          "starts": None, "done": None}]
     assert published("latest")["findings"] == []
 
@@ -148,7 +148,7 @@ def test_a_hidden_comment_or_a_long_text_fills_the_reason(github: Replies) -> No
     github[PULL]["body"] = "<!-- hidden\ncomment -->\n_Requested by A_\n\n" + "a" * 601 + "\n\nSecond.\n" + MERGE
     assert pull_asks.main(ARGS) == 0
     row, = published("rows")["rows"]
-    assert (row["step"], row["why"], row["red_line"]) == ("button", "a" * 600, None)
+    assert (row["step"], row["why"]) == ("button", "a" * 600)
     assert row["command"] == f"gh pr merge 1 --repo acme/widgets --match-head-commit {SHA}"
 
 
@@ -268,6 +268,36 @@ def add_issue(replies: Replies, number: int, body: str | None = f"Your step: {DE
         "body": body, "created_at": created}
 
 
+@pytest.mark.parametrize("source", [None, "issues"])
+def test_a_merge_is_ready_before_pacific_midnight(github: Replies, source: str | None) -> None:
+    github[PULL]["body"] = f"{MERGE}\nDue: 2026-01-02"
+    midnight = datetime(2026, 1, 2, 8, tzinfo=UTC)
+    if source:
+        put_asks(datetime.now(UTC), [])
+    for now, starts, counts in [
+        (midnight - timedelta(seconds=1), "2026-01-02T00:00:00-08:00", "1 later, 0 ready"),
+        (midnight, None, "0 later, 1 ready" if source else "1 ready"),
+    ]:
+        result, = pull_asks.measure("acme", "ask:merge", "reviewer", BUCKET, "pull-asks", True, now, source)
+        assert result.detail == ("0 asks, " if source else "") + counts
+        row, = published("rows")["rows"]
+        assert row["starts"] == starts
+        assert row["command"] == f"gh pr merge 1 --repo acme/widgets --match-head-commit {SHA}"
+
+
+def test_a_merge_takes_its_date_from_a_body_without_its_step(github: Replies) -> None:
+    github[PULL]["body"] = "Due: 2026-01-03\nCloses #6\nCloses #5\nCloses #4\nCloses #3"
+    add_issue(github, 4, "Due: 2026-01-04")
+    add_issue(github, 5, f"Your step: {DECIDE}\r\nDue: 2026-07-01\r\nHolds up: Orders.")
+    add_issue(github, 6, f"{MERGE}\nDue: 2026-01-06")
+    add_pull(github, 2, body=f"{MERGE}\nCloses #5")
+    now = datetime(2026, 1, 2, 8, tzinfo=UTC)
+    result, = pull_asks.measure("acme", "ask:merge", "reviewer", BUCKET, "pull-asks", True, now)
+    assert result.detail == "1 later, 1 ready"
+    assert [(row["say"], row["holds"], row["starts"]) for row in published("rows")["rows"]] == [
+        (DECIDE, "Orders.", "2026-07-01T00:00:00-07:00"), (SAY, None, None)]
+
+
 def test_an_ask_of_a_later_day_is_lost_or_looks_due(github: Replies) -> None:
     github["/search/issues"] = []
     add_issue(github, 7)
@@ -284,22 +314,26 @@ def test_an_ask_of_a_later_day_is_lost_or_looks_due(github: Replies) -> None:
     assert begins == datetime(tomorrow.year, tomorrow.month, tomorrow.day, tzinfo=ZoneInfo("America/Los_Angeles"))
     assert [row] == [
         {"kind": "ask", "item": "widgets#7", "url": f"{URL}/issues/7", "title": "Decide", "say": DECIDE, "holds": None, "link": None,
-         "why": "", "red_line": None, "step": "open", "command": None, "since": "2026-01-02T00:00:00+00:00", "starts": None, "done": None}]
+         "why": "", "step": "open", "command": None, "since": "2026-01-02T00:00:00+00:00", "starts": None, "done": None}]
     assert "1 asks, 1 later, 0 ready" in published("latest")["summary"]
 
 
-def test_a_bad_date_hides_an_ask_or_utc_shows_tomorrows_ask_early(github: Replies) -> None:
+def test_a_bad_date_hides_a_row_or_crossing_midnight_splits_the_list(github: Replies) -> None:
     now = datetime(2026, 1, 2, 7, 59, tzinfo=UTC)
     add_issue(github, 7)
     add_issue(github, 8)
+    for number, day in enumerate(["", "bad", "20260103", "2026-02-30", "2026-01-01", "2025-12-31", "2026-01-02"], 11):
+        add_pull(github, number, body=f"{MERGE}\nDue: {day}")
     add_issue(github, 10, created="2026-01-02T00:00:01Z")
-    put_asks(now - timedelta(hours=1), [{**ASK, "number": 10, "due": "bad"}, ASK, {**ASK, "number": 8, "due": "2026-01-02"}])
+    read_at = now + timedelta(minutes=1)
+    put_asks(read_at - timedelta(hours=1), [{**ASK, "number": 10, "due": "bad"}, ASK, {**ASK, "number": 8, "due": "2026-01-02"}])
     with patch.object(pull_asks, "datetime", wraps=datetime) as clock:
-        clock.now.return_value = now
+        clock.now.return_value = read_at
         result, = pull_asks.measure("acme", "ask:merge", "reviewer", BUCKET, "pull-asks", True, now, "issues")
-    assert result.detail == "2 asks, 1 later, 1 ready"
+    assert result.detail == "2 asks, 2 later, 7 ready"
     assert [(row["item"], row["starts"]) for row in published("rows")["rows"]] == [
-        ("widgets#1", None), ("widgets#7", None), ("widgets#8", "2026-01-02T00:00:00-08:00"), ("widgets#10", None)]
+        ("widgets#1", None), *((f"widgets#{number}", None) for number in range(11, 17)),
+        ("widgets#17", "2026-01-02T00:00:00-08:00"), ("widgets#7", None), ("widgets#8", "2026-01-02T00:00:00-08:00"), ("widgets#10", None)]
 
 
 @pytest.mark.parametrize(("age", "state"), [

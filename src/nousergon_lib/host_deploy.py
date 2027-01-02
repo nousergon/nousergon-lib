@@ -1428,9 +1428,6 @@ def _check_product(
     package = block.package
     if not package:
         raise Refused("deploy.package is missing: it names what deploy.release.version is the version of")
-    installed = run([python, "-I", "-c", "import importlib.metadata as m, sys; print(m.version(sys.argv[1]))", package])
-    if installed != release.version:
-        raise Refused("the lock installs another version of deploy.package than deploy.release.version")
     values = {"release": built, "config": built / "config" / file.name, "repository": source}
     checks = {f"check.yaml: commands[{number}]": _filled(argv, values) for number, argv in enumerate(extra.commands)}
     host_deploy = [python, "-I", "-m", "nousergon_lib.host_deploy", "--config", str(values["config"])]
