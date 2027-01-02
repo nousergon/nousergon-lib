@@ -10,7 +10,8 @@ Each row has the owner's own text, from lines that somebody wrote for him::
     Your link: https://example.com/keys.sh
     Holds up: Every order waits for it.
 
-A pull request has the first line in its own body or in an issue that it closes. An ask may have the command and the link too.
+A pull request takes the step, what it holds up and its due day from its own body or the first issue it closes with a step.
+An ask may have the command and the link too.
 ``holds`` says what stands still until he did the step, so that he can be called for it. Null means that it can wait. ``say``
 and ``holds`` are the sentences as they were written: whoever shows them makes them safe for the place. Without the line ``say`` is null, the record
 names the item, and the check asks for attention once one has waited for ``UNSAID_HOURS``.
@@ -19,7 +20,7 @@ A merge that he can't do yet has no row. The record names it with the reason and
 each pull request whose text leaves the merge to him (``Merge: Brian`` or ``Merge: owner``) without the label, at once. Somebody then
 adds the label, or makes it a draft while it isn't his turn. A draft is only counted.
 
-``starts`` is the moment from which an issue with a later ``Due:`` day can be done, and null for everything that waits now. ``done`` is when
+``starts`` is Pacific midnight on a future ``Due: YYYY-MM-DD`` day for a merge or an ask, and null otherwise. ``done`` is when
 an item was merged or closed as completed. Such rows come from this check's own last list, so only what stood on it is shown as
 done: for ``DONE_HOURS``, the newest ``DONE_ROWS``. If GitHub doesn't show such an item, the run fails and the last list stays, so the
 next run asks again. A list older than ``DONE_HOURS`` isn't looked at, so this ends by itself.
@@ -49,6 +50,7 @@ from pydantic import AwareDatetime, BaseModel, Field, StrictBool, StrictInt
 from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.github_http import GITHUB_API, GitHubApiFault, api_json
 from nousergon_lib.issue_ledger import closed_by
+from nousergon_lib.open_asks import DUE
 from nousergon_lib.redline.approval import approved, reviews_of
 from nousergon_lib.review_request import Get, Name, Sha, pages
 from nousergon_lib.run_check import (
@@ -310,11 +312,25 @@ def _said(body: str) -> dict[str, str | None]:
     return {"say": say, "holds": _line(HOLDS, body) if say else None}
 
 
-def _closed_said(get: Get, body: str, repo: str) -> dict[str, str | None]:
-    """What an issue that this body closes says to the owner."""
+def _merge_body(get: Get, body: str, repo: str) -> str:
+    """The first body with a step supplies all the owner's lines."""
+    if STEP.search(body):
+        return body
     issues = (_issue(get, name, number) for name, number in sorted(closed_by(body, repo)))
-    told = (_said(_plain(issue.body)) for issue in issues if issue)
-    return next((one for one in told if one["say"]), _said(""))
+    bodies = (_plain(issue.body) for issue in issues if issue)
+    return next((text for text in bodies if STEP.search(text)), "")
+
+
+def _starts(day: str | None, today: date) -> str | None:
+    if not day:
+        return None
+    try:
+        due = date.fromisoformat(day)
+    except ValueError:
+        return None
+    if day != due.isoformat() or due <= today:
+        return None
+    return datetime.combine(due, day_time(), OWNER_TIME).isoformat()
 
 
 def _since(get: Get, repo: str, number: int, label: str) -> str:
@@ -347,7 +363,7 @@ def _pull(get: Get, repo: str, number: int) -> _Pull:
     return pull
 
 
-def _grade(get: Get, repo: str, number: int, label: str, reviewer: str) -> str | dict[str, object]:
+def _grade(get: Get, repo: str, number: int, label: str, reviewer: str, today: date) -> str | dict[str, object]:
     pull = _pull(get, repo, number)
     if pull.html_url.lower() != f"https://github.com/{repo}/pull/{number}".lower():
         raise ValueError("unexpected pull request URL")
@@ -367,12 +383,13 @@ def _grade(get: Get, repo: str, number: int, label: str, reviewer: str) -> str |
     if "complexity:low" not in labels and not approved(reviews_of(get, repo, number), sha, reviewer):
         return "missing review"
     body = _plain(pull.body)
-    said = _said(body)
+    text = _merge_body(get, body, repo)
     return {
         "kind": "merge", "item": _item(repo, number), "url": pull.html_url, "title": pull.title,
-        **(said if said["say"] else _closed_said(get, body, repo)), "link": None,
+        **_said(text), "link": None,
         "why": _why(body), "step": "command" if failed else "button",
-        "command": _command(repo, number, sha, failed), "since": _since(get, repo, number, label), "starts": None, "done": None,
+        "command": _command(repo, number, sha, failed), "since": _since(get, repo, number, label),
+        "starts": _starts(_line(DUE, text), today), "done": None,
     }
 
 
@@ -383,19 +400,14 @@ def _document(bucket: str, check_id: str) -> object:
         return json_document(body.read().decode("utf-8"))
 
 
-def _asks(get: Get, bucket: str, check_id: str) -> Iterator[dict[str, object]]:
+def _asks(get: Get, bucket: str, check_id: str, today: date) -> Iterator[dict[str, object]]:
     asks = _Asks.model_validate(_document(bucket, check_id))
     now = datetime.now(UTC)
     if not now - timedelta(hours=1) <= asks.generated_utc <= now:
         raise ValueError("open asks outside the last hour")
-    today = now.astimezone(OWNER_TIME).date()
     for ask in sorted(asks.rows, key=lambda row: row.number):
         if ask.outcome == "MET":
             continue
-        try:
-            due = date.fromisoformat(ask.due) if ask.due else today
-        except ValueError:
-            due = today
         issue = _issue(get, ask.repo, ask.number)
         body = _plain(issue.body if issue else None)
         command = _line(COMMAND, body)
@@ -405,7 +417,7 @@ def _asks(get: Get, bucket: str, check_id: str) -> Iterator[dict[str, object]]:
             **_said(body), "link": _line(LINK, body),
             "why": "", "step": "command" if command else "open", "command": command,
             "since": issue.created_at.isoformat() if issue else None,
-            "starts": datetime.combine(due, day_time(), OWNER_TIME).isoformat() if due > today else None, "done": None,
+            "starts": _starts(ask.due, today), "done": None,
         }
 
 
@@ -468,9 +480,10 @@ def measure(owner: str, label: str, reviewer: str, bucket: str, check_id: str, p
         def get(path: str) -> tuple[object, str]:
             return api_json("GET", path, token)
 
+        today = now.astimezone(OWNER_TIME).date()
         late = False
         for repo, number in _pulls(get, owner, f'label:"{label}"'):
-            result = _grade(get, repo, number, label, reviewer)
+            result = _grade(get, repo, number, label, reviewer, today)
             if not isinstance(result, str):
                 rows.append(result)
                 continue
@@ -481,13 +494,15 @@ def measure(owner: str, label: str, reviewer: str, bucket: str, check_id: str, p
         unlabelled = [f"{item} (no label)" for item in _unlabelled(get, owner, label)]
         hidden += unlabelled
         rows.sort(key=lambda row: str(row["since"]))
-        counts["ready"] = len(rows)
+        counts["ready"] = sum(row["starts"] is None for row in rows)
         if with_asks is not None:
             if with_asks == check_id or not re.fullmatch(r"[A-Za-z0-9._-]+", with_asks):
                 raise ValueError("expected a separate open asks check id")
-            rows.extend(_asks(get, bucket, with_asks))
-            counts["later"] = sum(row["starts"] is not None for row in rows)
-            counts["asks"] = len(rows) - counts["ready"] - counts["later"]
+            rows.extend(_asks(get, bucket, with_asks, today))
+            counts["asks"] = sum(row["kind"] == "ask" and row["starts"] is None for row in rows)
+        later = sum(row["starts"] is not None for row in rows)
+        if later or with_asks is not None:
+            counts["later"] = later
         done = _done(get, _before(bucket, check_id, now), {row["url"] for row in rows}, now)
     except Exception as exc:  # noqa: BLE001 - keep the last complete rows
         state, detail = "unknown", f"owner list could not be read: {failure_location(exc)}"
