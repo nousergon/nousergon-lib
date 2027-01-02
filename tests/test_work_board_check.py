@@ -162,11 +162,42 @@ def test_missing_record_cannot_pass(board):
 
 @pytest.mark.parametrize("answer", [
     500, {}, {"state": "closed"}, {"state": "private"}, {"state": "open"},
-    {"state": "open", "closed_at": None, "number": 8}, {"state": "open", "closed_at": None, "pull_request": {}},
+    {"state": "open", "closed_at": None, "number": 8},
 ])
 def test_failed_or_incomplete_issue_read_never_means_open(board, answer):
     board.answer = answer
     assert board.run(1)
+
+
+def test_an_answer_that_cannot_be_judged_does_not_hide_the_other_cards(board, monkeypatch):
+    board.records["ledger"]["rows"] = [{**_LEDGER, "item": "app#8", "url": None}]
+    monkeypatch.setattr(work_board_check, "api_json", lambda _method, path, _token: (
+        ({} if path.endswith("/8") else {"number": 7, **_CLOSED}), ""))
+    assert {row["key"] for row in board.run(1)} == {"ledger:acme/app#8", "shipru:acme/app#7"}
+
+
+@pytest.mark.parametrize("answer,expected", [({"state": "open", "closed_at": None}, 0), ({**_CLOSED, "state_reason": None}, ATTENTION_EXIT)])
+def test_a_pull_request_that_shipru_reviews_is_judged_as_open_or_closed(board, answer, expected):
+    board.answer = {**answer, "pull_request": {}}
+    findings = board.run(expected)
+    assert all("closed but shown open" in row["detail"] for row in findings)
+
+
+@pytest.mark.parametrize("ended,expected", [("2026-12-30T16:00:00Z", 0), ("2026-12-30T16:08:00Z", ATTENTION_EXIT), (None, ATTENTION_EXIT)])
+def test_a_lead_run_that_ended_before_its_issue_closed_is_not_stale_for_ever(board, ended, expected):
+    board.records["shipru"]["rows"] = []
+    board.records["gen"]["rows"] = [{"table": "lead_run", "track": "acme/plan#1", "taken": "2026-12-30T15:00:00Z",
+                                     "item": "app#7", "ended": ended}]
+    board.answer = _CLOSED
+    board.run(expected)
+
+
+def test_a_pull_request_on_another_list_is_named(board):
+    board.records["shipru"]["rows"] = []
+    board.records["ledger"]["rows"] = [_LEDGER]
+    board.answer = {"state": "open", "closed_at": None, "pull_request": {}}
+    finding, = board.run(ATTENTION_EXIT)
+    assert (finding["key"], finding["detail"]) == ("ledger:acme/app#7", "in progress: names a pull request, not an issue")
 
 
 @pytest.mark.parametrize("rows", [[], None, [{"table": "issue", "stage": "ready", "issue": "private"}]])
