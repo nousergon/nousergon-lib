@@ -3179,10 +3179,39 @@ def test_notes_that_cannot_be_read_are_removed_untold_or_hide_a_new_fault(tmp_pa
     _ = host.deploy()
     notes = host.root / "problem.txt"
     _ = notes.write_bytes(b"a worker \xff") if unreadable == "bytes" else notes.mkdir()
+
+    def refuse(*_: str) -> None:
+        raise OSError
+
+    assert deploy.main(host.config, publish=refuse, deployer=host.deployer()) == 1
     (host.units_dir / host.timer).unlink()
     told = _told(host)
-    assert f"{A[:12]} reinstalled after " in told and "problem.txt cannot be read: " in told
-    assert "problem.txt cannot be read: " in _told(host) and (notes.is_dir() or notes.read_bytes() == b"a worker \xff")
+    assert f"{A[:12]} reinstalled after " in told and "problem.txt cannot be read and is kept as problem.txt.aside-" in told
+    (aside,) = host.root.glob("problem.txt.aside-*")
+    assert aside.is_dir() or aside.read_bytes() == b"a worker \xff"
+    assert host.published() == ["ok"]
+
+
+def test_a_repair_goes_on_when_its_note_cannot_be_kept_and_the_next_run_finds_a_healthy_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+    (host.units_dir / host.timer).unlink()
+    write = deploy.write_record
+
+    def full(path: Path, text: str) -> None:
+        if path.name == "problem.txt":
+            raise OSError(28, "No space left on device")
+        write(path, text)
+
+    def refuse(*_: str) -> None:
+        raise OSError
+
+    with monkeypatch.context() as patched:
+        patched.setattr(deploy, "write_record", full)
+        assert deploy.main(host.config, publish=refuse, deployer=host.deployer()) == 1
+    assert f"{A[:12]} reinstalled after " in _told(host) and host.published() == ["ok"]
 
 
 @pytest.mark.parametrize("busy", [3, 99], ids=["answers in time", "never answers"])
