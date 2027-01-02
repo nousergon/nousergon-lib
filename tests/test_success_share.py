@@ -297,20 +297,21 @@ def test_missing_data_never_reads_as_healthy(days, state):
     assert _grade(*days).state == state
 
 
-FINE, BROKE = Counts(due=1, good=1), Counts(due=1, bad=1)
+FINE = Counts(due=1, good=1)
 
 
-@pytest.mark.parametrize("days, recent, repaired", [
-    ([BROKE, FINE, FINE], 2, True),
-    ([BROKE, FINE, FINE], None, False),  # the setting is off
-    ([FINE, BROKE, FINE], 2, False),
-    ([BROKE, FINE, Counts(due=1)], 2, False),  # the newest run has no result
-    ([BROKE, FINE, None], 2, False),  # the newest day was not measured
-    ([BROKE, Counts(), Counts()], 2, False),  # nothing ran since
+@pytest.mark.parametrize("days, repaired", [
+    ([FINE, FINE], True),
+    ([FINE, Counts(due=1, bad=1)], False),
+    ([FINE, Counts(due=1)], False),  # a run without a result
+    ([Counts(due=24, good=24)] * 4 + [Counts(due=24, good=23)], False),  # as well, though 99.1% are known to be good
+    ([FINE, None], False),  # a day that could not be read
+    ([Counts(due=1, good=1, whole=False), FINE], False),  # a day of which the journal holds only a part
+    ([Counts(), Counts()], False),  # nothing ran since
 ])
-def test_a_repaired_job_alarms_for_weeks_or_a_broken_one_looks_repaired(days, recent, repaired):
-    rows = {day: Row("s", counts) for day, counts in zip(D, days) if counts is not None}
-    assert success_share.recovered(rows, 0.99, D[: len(days)], recent) is repaired
+def test_a_broken_job_or_one_nobody_can_judge_looks_repaired(days, repaired):
+    read = {day: counts for day, counts in zip(D, days) if counts is not None}
+    assert success_share.recovered(read, 0.99, D[: len(days)]) is repaired
 
 
 @given(st.lists(st.builds(Counts, due=st.integers(0, 300), good=st.integers(0, 300), bad=st.integers(0, 9)), min_size=1, max_size=9))
