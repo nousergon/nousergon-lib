@@ -119,7 +119,7 @@ def _work(root: Path, idle: Idle) -> str:
         return "resync"
     if (proven["release"], proven["boot"]) != (release, BOOT_ID.read_text().strip()):
         return "unproven"
-    if any((root / name).exists() for name in ("activation.json", "problem.txt")):
+    if (root / "activation.json").exists() or any(root.glob("problem*.txt")):  # what `Deployer.note` keeps
         return "unfinished"
     if files(root) != idle["files"]:
         return "files"

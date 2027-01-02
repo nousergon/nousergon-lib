@@ -459,7 +459,7 @@ def test_an_error_that_could_not_be_stored_is_kept_and_stored_by_the_next_run(
     host = Host(tmp_path)
     host.fail_once, aws.failing = {" fetch "}, {service}
     assert host.main() == 1
-    assert host.deployer().problem.exists()
+    assert host.deployer().pending()
     out, err = capfd.readouterr()
     assert PRIVATE not in out + err + caplog.text
     assert "ReadTimeoutError at test_host_release.py:" in out + caplog.text
@@ -2448,7 +2448,7 @@ def test_what_systemd_loaded_is_read_after_a_reload_and_must_be_the_release_file
     control.mkdir()
     shutil.copy(host.units_dir / HEALTH_TIMER, control)
     _ = host.deployer().tend(host.root / "releases" / host.commit)
-    assert "has not loaded this release's unit file" in host.deployer().problem.read_text()
+    assert "has not loaded this release's unit file" in host.deployer().pending()[-1]
 
 
 def test_a_worker_that_restarts_between_runs_turns_each_of_those_runs_red(tmp_path: Path, aws: Aws) -> None:
@@ -2730,11 +2730,11 @@ def test_a_run_that_stops_or_fails_at_any_step_is_completed_by_the_next_runs(
     assert last > 10 and len(aws.stored) == len(aws.metric) == 1
     for stop_at in range(1, last + 1):
         host = interrupted(str(stop_at))
-        kept = host.deployer().problem.exists()
+        kept = bool(host.deployer().pending())
         codes = [host.main(), host.main()]
         assert host.state() in ended, (stop_at, host.calls)
         held = host.held(host.commit)
-        assert codes[1] == held and not host.deployer().problem.exists(), stop_at
+        assert codes[1] == held and not host.deployer().pending(), stop_at
         assert "error" in aws.stored or not (kept or held or start is repairing), stop_at
         assert 0 in aws.metric or not (kept or held or start is repairing), stop_at
     assert PRIVATE not in "".join(capfd.readouterr())
@@ -3184,10 +3184,22 @@ def test_a_repair_or_a_fault_is_forgotten_when_it_could_not_be_published_at_once
         host.commit, host.fail = B, {step}
         assert deploy.main(host.config, publish=refuse, deployer=host.deployer()) == 1
     host.commit, host.fail = A, set()
-    assert re.fullmatch(
-        rf"error: deploy failed: qualification [^;]*; {A[:12]} had to be reinstalled: [^;]*; deploy failed: [^;]*exited 1", _told(host)
-    )
+    first, *others = _told(host).split("; ")
+    assert first == "error: deploy failed: qualification command 1 exited 1" and len(others) == 2
+    assert f"{A[:12]} had to be reinstalled: " in " ".join(others) and "deploy failed: CommandFailed" in " ".join(others)
     assert host.published() == ["ok"]
+
+
+def test_a_note_that_cannot_be_read_is_removed_untold(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+    unread = host.root / "problem-1.txt"
+    unread.mkdir()
+    (host.units_dir / host.timer).unlink()
+    assert re.fullmatch(rf"error: {A[:12]} had to be reinstalled: [^;]*; problem-1.txt cannot be read: [^;]*", _told(host))
+    unread.rmdir()
+    _ = unread.write_text("a worker restarted")
+    assert _told(host) == "error: a worker restarted" and host.published() == ["ok"]
 
 
 @pytest.mark.parametrize("step", [" fetch ", " qualify"])
@@ -3217,6 +3229,14 @@ def test_an_activation_that_was_cut_short_stays_open_or_its_fault_untold_when_th
     stop_during_activation()
     host.commit, host.fail = "e" * 40, {step, "daemon-reload"}
     assert re.search(r"exited 1; .*rollback.*CommandFailed", _told(host))
+
+    host.fail = set()
+    _ = host.published()
+    host.commit = "f" * 40
+    stop_during_activation()
+    host.commit, host.bad, host.fail = "0" * 40, {"f" * 40}, {step}
+    assert re.search(r"exited 1; the activation of f{12} that was cut short failed and was taken back: ", _told(host))
+    assert deploy.Activation.read(host.root) is None and (host.root / "current").resolve().name == "e" * 40
 
 
 @pytest.mark.parametrize("busy", [3, 99], ids=["answers in time", "never answers"])
