@@ -54,12 +54,13 @@ def check(monkeypatch, tmp_path, capsys, objects: dict[str, str | None], **setti
     s3_requests.main(["--config", str(tmp_path / "config.yaml")])
     said = capsys.readouterr()
     assert "sk-the-key" not in said.out + said.err
+    assert ACCOUNT not in said.out + said.err
     return json.loads(said.out[said.out.index("{\n"):said.out.rindex("\n}\n") + 2])
 
 
 def test_a_request_is_counted_for_the_wrong_caller_or_day_or_at_the_wrong_price(monkeypatch, tmp_path, capsys):
     objects = {
-        "data/2030-01-02-00-10-00-A1": line() + "cut off li",
+        "data/2030-01-02-00-10-00-A1": line() + line()[:line().index('"') + 1],
         "data/2030-01-02-23-10-00-B2": line() + line("REST.GET.OBJECT", requester=ROLE.format("console")),
         "data/2030-01-01-23-10-00-C3": line(), "data/2030-01-03-00-10-00-D4": line()}
     found = check(monkeypatch, tmp_path, capsys, objects)
@@ -79,7 +80,8 @@ def test_a_request_is_counted_for_the_wrong_caller_or_day_or_at_the_wrong_price(
 @pytest.mark.parametrize("objects, detail", [
     ({"data/2030-01-01-23-10-00-C3": line()}, "no access logs for 2030-01-02"),
     ({"data/2030-01-02-00-10-00-A1": line(), "data/2030-01-02-00-20-00-B2": None}, "1 of 2 log objects of 2030-01-02 could not be read"),
-    ({"data/2030-01-02-00-10-00-A1": "another format\n"}, "the access logs of 2030-01-02 hold no request that can be read; 1 lines are not in S3's format"),
+    ({"data/2030-01-02-00-10-00-A1": line(), "data/2030-01-02-00-20-00-B2": "another format\n"}, "1 of 2 log objects of 2030-01-02 hold no request in S3's format"),
+    ({"data/2030-01-02-00-10-00-A1": line(), "data/2030-01-02-00-20-00-B2": ""}, "1 of 2 log objects of 2030-01-02 hold no request in S3's format"),
 ])
 def test_logs_that_are_missing_or_read_in_part_look_like_few_requests(monkeypatch, tmp_path, capsys, objects, detail):
     found = check(monkeypatch, tmp_path, capsys, objects)
@@ -101,11 +103,14 @@ def test_the_totals_leave_out_the_groups_without_a_row(monkeypatch, tmp_path, ca
 
 def test_an_account_id_is_published(monkeypatch, tmp_path, capsys):
     text = line(key=f"AWSLogs/{ACCOUNT}/x/y") + line(requester="79a59df900b949e5") + line(requester=f"arn:aws:iam::{ACCOUNT}:root")
-    assert ACCOUNT not in json.dumps(check(monkeypatch, tmp_path, capsys, {"data/2030-01-02-00-10-00-A1": text}))
+    logs = [{"log_bucket": f"logs-{ACCOUNT}", "log_prefix": f"{ACCOUNT}/"}]
+    for objects in ({f"{ACCOUNT}/2030-01-02-00-10-00-A1": text}, {}):
+        assert ACCOUNT not in json.dumps(check(monkeypatch, tmp_path, capsys, objects, logs=logs))
 
 
 @pytest.mark.parametrize("requester, name", [
     (ROLE.format("box"), "box"), (f"arn:aws:iam::{ACCOUNT}:user/team/ann", "ann"), (f"arn:aws:iam::{ACCOUNT}:root", "other"),
+    (f"arn:aws:sts::{ACCOUNT}:federated-user/ann@example.com", "other"), (f"arn:aws:sts::{ACCOUNT}:assumed-role/box", "other"),
     ("79a59df900b949e5", "other"), ("-", "anonymous")])
 def test_a_caller_cannot_be_told_from_another(requester, name):
     assert requester_name(requester) == name

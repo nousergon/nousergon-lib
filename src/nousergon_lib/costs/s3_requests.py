@@ -44,11 +44,13 @@ MAX_AGE = timedelta(hours=6)
 READERS = 16
 Tier = Literal["tier1", "tier2", "free"]
 TIERS: tuple[Tier, ...] = ("tier1", "tier2", "free")
-#: Owner, bucket, time, address, requester, request id, operation, key, and the start of the quoted request. What follows may hold a
-#: caller's own quotes, and AWS adds fields at the end.
-LINE = re.compile(r'\S+ (?P<bucket>\S+) \[[^]]+\] \S+ (?P<requester>\S+) \S+ (?P<operation>[A-Z0-9]+(?:\.[A-Z0-9_]+)+) (?P<key>\S+) (?:"|- )')
+#: Owner, bucket, time, address, requester, request id, operation, key, request, and status to turn-around time. The request may hold
+#: a caller's own quotes, and so may what follows the times; AWS adds fields at the end.
+LINE = re.compile(r'\S+ (?P<bucket>\S+) \[[^]]+\] \S+ (?P<requester>\S+) \S+ (?P<operation>[A-Z0-9]+(?:\.[A-Z0-9_]+)+) (?P<key>\S+) (?:".*"|-) (?:\d{3}|-)(?: \S+){5} ')
 #: The reads that AWS bills as lists.
 LISTS = frozenset({"REST.GET.BUCKET", "REST.GET.BUCKETVERSIONS", "REST.GET.SERVICE", "REST.GET.UPLOADS", "REST.GET.UPLOAD"})
+#: The callers that have a name of ours. A federated user's is chosen by whoever asked for the session.
+CALLER = re.compile(r"arn:[a-z-]+:(?:sts::\d{12}:assumed-role/(?P<role>[\w+=,.@-]+)/.+|iam::\d{12}:(?:user|role)/(?:.*/)?(?P<own>[\w+=,.@-]+))")
 ACCOUNT = re.compile(r"(?<!\d)\d{12}(?!\d)")
 
 Name = Annotated[str, Field(pattern=r"^\S+$")]
@@ -95,13 +97,11 @@ class S3(Protocol):
 
 
 def requester_name(requester: str) -> str:
-    """A role's or a user's own name. What else S3 writes names an account, and stays out."""
+    """A role's or a user's own name. What else S3 writes can name an account or a person, and stays out."""
     if requester == "-":
         return "anonymous"
-    kind, _, name = requester.rpartition(":")[2].partition("/")
-    if requester.startswith("arn:") and name:
-        return name.split("/")[0] if kind == "assumed-role" else name.rpartition("/")[2]
-    return "other"
+    found = CALLER.fullmatch(requester)
+    return (found["role"] or found["own"]) if found else "other"
 
 
 def tier(operation: str) -> Tier:
@@ -175,14 +175,15 @@ class Check:
             read = list(readers.map(partial(_read, self._s3, logs.log_bucket, self._config.key_depth), keys))
         if failed := read.count(None):
             return "unknown", f"{failed} of {len(keys)} log objects of {self._day} could not be read"
-        requests = unparsed = 0
+        requests = unparsed = foreign = 0
         for groups, lines in (one for one in read if one is not None):
             self._groups.update(groups)
             requests += groups.total()
             unparsed += lines
+            foreign += not groups
         self._unparsed += unparsed
-        if not requests:
-            return "unknown", f"the access logs of {self._day} hold no request that can be read; {unparsed} lines are not in S3's format"
+        if foreign:
+            return "unknown", f"{foreign} of {len(keys)} log objects of {self._day} hold no request in S3's format"
         return "ok", f"{requests} requests on {self._day}; {unparsed} lines are not in S3's format"
 
     def measure(self) -> list[Measurement]:
@@ -201,7 +202,8 @@ class Check:
 
 
 def keyed(config: S3RequestsConfig) -> dict[str, Logs]:
-    return {f"{logs.log_bucket}/{logs.log_prefix}": logs for logs in config.logs}
+    """Each log under its place in the configuration. Its bucket and prefix can hold an account id, and the key is published."""
+    return {f"log {place}": logs for place, logs in enumerate(config.logs, 1)}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
