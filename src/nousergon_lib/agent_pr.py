@@ -32,7 +32,7 @@ the branch has. It takes no branch outside :data:`AGENT_BRANCHES`, so never ``ma
 
 ``merge`` lands exactly the commit it was given, by the branch's merge queue or by squash. It refuses when the
 head moved, a check is not green, the pull request is a draft, the change can't be classified, or the review it needs has
-not passed this commit. Right before it merges it reads again what people said, and fails when that changed while it worked:
+not passed this commit. Right before it merges it reads again what it judged people's word by, and fails when that changed while it worked:
 a rerun judges it anew. It never approves, and never asks GitHub to bypass a rule.
 
 A change on a red line, or one whose own ``Merge:`` line leaves it to a person, also needs the approval of the login in
@@ -278,7 +278,8 @@ def _label_name(row: Json) -> str:
 
 
 class _People(NamedTuple):
-    """What people can still change while a merge is being prepared."""
+    """What the merge judges people's word by, and they can still change. The text of a review and the comments on lines
+    of code aren't in it: no rule reads them, so they decide nothing."""
 
     pull: Json
     events: list[Json]
