@@ -1294,12 +1294,13 @@ def test_a_large_issue_without_a_reason_writes_nothing(issue, count, level, reas
 
 
 @pytest.mark.parametrize("reason", ["", "Not split because: one shared format\n"])
-def test_level_five_is_always_split_even_with_a_reason(issue, reason):
+def test_level_five_cannot_start_even_with_a_reason(issue, reason):
     body = "Keep all rows together.\n" * 37 + reason + VALID
     result, writes = issue(*READY, "--milestone=Next", body=body)
     assert (result["outcome"], result["reason"]) == ("refused", "too_large")
     assert (result["level"], result["demands"]) == (5, 37)
-    assert "Level 5 is always split" in result["needs"]
+    assert "Split it" in result["needs"]
+    assert "build it yourself and open a pull request for review" in result["needs"]
     assert "Not split because" not in result["needs"]
     assert not writes
 
