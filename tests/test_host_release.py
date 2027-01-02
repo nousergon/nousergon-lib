@@ -3169,7 +3169,25 @@ def test_a_next_release_that_cannot_be_had_leaves_the_running_one_broken_or_hide
 
     (host.units_dir / host.timer).unlink()
     host.fail |= {"daemon-reload"}
-    assert re.match(rf"error: (deploy failed: )?[^;]*exited 1; {running[:12]} could not be reinstalled: CommandFailed", _told(host))
+    assert re.match(rf"error: [^;]*exited 1; .*{running[:12]} could not be reinstalled: CommandFailed", _told(host))
+
+
+def test_a_repair_or_a_fault_is_forgotten_when_it_could_not_be_published_at_once(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+
+    def refuse(*_: str) -> None:
+        raise OSError
+
+    for step in (" fetch ", " qualify"):
+        (host.units_dir / host.timer).unlink()
+        host.commit, host.fail = B, {step}
+        assert deploy.main(host.config, publish=refuse, deployer=host.deployer()) == 1
+    host.commit, host.fail = A, set()
+    assert re.fullmatch(
+        rf"error: deploy failed: qualification [^;]*; {A[:12]} had to be reinstalled: [^;]*; deploy failed: [^;]*exited 1", _told(host)
+    )
+    assert host.published() == ["ok"]
 
 
 @pytest.mark.parametrize("step", [" fetch ", " qualify"])

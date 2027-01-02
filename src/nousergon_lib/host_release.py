@@ -90,6 +90,8 @@ PREPARE_SECONDS: Final = 600
 ROLLBACK_LIMIT: Final = 3
 #: Runs in a row that must end with a watched release unhealthy before it is rolled back.
 WATCH_LIMIT: Final = 2
+#: Notes kept while nothing can be published, the newest.
+MAX_NOTES: Final = 20
 #: The longest an operator may let an admission check run before activation; timeout(1) then exits 124.
 PREFLIGHT_SECONDS_MAX: Final = 600
 #: A failed command's stdout is kept up to this size, unlogged, for a product probe to read.
@@ -839,6 +841,8 @@ class Deployer:
     observed: Proof | None = field(init=False, default=None)
     #: This run's typed envelope findings.
     findings: list[Finding] = field(init=False, default_factory=list)
+    #: What is not published yet (`note`), once read from `problem`.
+    notes: list[str] | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         self.run_id = f"{self.spec.product}-deploy:" + time.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1571,28 +1575,48 @@ class Deployer:
         """`watch` after a run that failed: a fault in it comes beside the first one, never in its place."""
         try:
             return self.watch()
-        except Exception as failure:
+        except (Exception, SystemExit) as failure:
             return reason(failure)
 
-    def repaired(self, current: Path | None) -> str:
-        """Repairs the release that runs, when no newer one can take its place in this run. What to add to the error."""
+    def note(self, fault: str) -> None:
+        """Adds what this run found wrong or repaired to what the next publication tells."""
+        self.notes = self.pending(but=fault)
+        self.notes.append(" ".join(fault.split()))
+        with suppress(OSError):  # a full disk must not keep the run from its repair, nor its failure from being told
+            write_record(self.problem, "\n".join(self.notes[-MAX_NOTES:]))
+
+    def pending(self, *, but: str = "") -> list[str]:
+        """What is not published yet, of this run and of earlier ones, each once and the newest last."""
+        if self.notes is None:
+            try:
+                self.notes = self.problem.read_text(errors="replace").splitlines()
+            except FileNotFoundError:
+                self.notes = []
+            except OSError as failure:  # never in the way of a repair or a publication
+                self.notes = [f"what earlier runs noted cannot be read: {reason(failure)}"]
+        return [note for note in self.notes if note != " ".join(but.split())]
+
+    def repair(self, current: Path | None) -> None:
+        """Looks after the release that runs, when no newer one can take its place in this run."""
         if current is None:
-            return ""
+            return
         try:
             problem = self.tend(current)
-        except Exception as failure:
+        except (Exception, SystemExit) as failure:
             problem = reason(failure)
-        return f"; {current.name[:12]} could not be reinstalled: {problem}" if problem else ""
+        if problem:
+            self.note(f"{current.name[:12]} could not be reinstalled: {problem}")
 
     @contextmanager
     def or_repair(self, current: Path | None, incomplete: str) -> Generator[None]:
         """What gets the next release. When it fails, so does the run, but not before the release that runs is repaired.
-        `incomplete` is what an open record's own repair left undone."""
+        `incomplete` is what the repair of an open record left undone, which a next release would have replaced."""
         try:
             yield
-        except Exception as failure:
-            if left := self.repaired(current) or incomplete:
-                raise Refused(f"{reason(failure)}{left}") from failure
+        except (Exception, SystemExit):
+            if incomplete:
+                self.note(incomplete.removeprefix("; "))
+            self.repair(current)
             raise
 
     def reconcile(self) -> tuple[str, str]:
@@ -1623,7 +1647,7 @@ class Deployer:
         held, deferred = self.held(release), self.deferred(release).exists()
         if held or deferred:
             self.log("release", "deferred" if deferred else "held", release=head)
-            incomplete = self.repaired(settled) or incomplete
+            self.repair(settled)
             if held:
                 return "error", f"{head[:12]} held after a failed activation{incomplete}"
             detail = f"{head[:12]} deferred after a host fault"
@@ -1642,7 +1666,8 @@ class Deployer:
                 self.qualify(release)
                 admitted = self.admitted(release)
             if not admitted:
-                return "error", f"{head[:12]} refused by its preflight{self.repaired(settled) or incomplete}"
+                self.repair(settled)
+                return "error", f"{head[:12]} refused by its preflight{incomplete}"
             # A superseding record keeps the replaced record's origin, prior and evidence: the
             # predecessor survives a second failure, and a host known faulty is not observed again.
             record = Activation(
@@ -1684,8 +1709,8 @@ class Deployer:
 
     @property
     def problem(self) -> Path:
-        """What a run found wrong and has not yet published, kept until a publish succeeds: the host
-        may be well again by the next run, which would otherwise report nothing."""
+        """What runs found wrong or repaired and have not yet published (`note`), one a line, kept until a publish
+        succeeds: the host may be well again by the next run, which would otherwise report nothing."""
         return self.spec.root / "problem.txt"
 
     def tend(self, release: Path) -> str | None:
@@ -1709,7 +1734,7 @@ class Deployer:
                 self.log("worker", "stopped", release=release.name, reason=found, action="starting it")
             else:
                 self.log("units", "drifted", release=release.name, reason=found)
-            write_record(self.problem, f"{release.name[:12]} had to be reinstalled: {found}")
+            self.note(f"{release.name[:12]} had to be reinstalled: {found}")
             now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             return self.begin(Activation(release, release, linked(root / "previous"), now, origin_live_before=live))
         if seen.boot == proven.boot and seen.invocations != proven.invocations:
@@ -1727,7 +1752,7 @@ class Deployer:
                 (deliberate if count == "0" else failed).append(units.place(worker))
             self.log("worker", "restarted", release=release.name, failed=failed, deliberate=deliberate)
             if failed:
-                write_record(self.problem, f"{release.name[:12]} restarted since the last run: {', '.join(failed)}")
+                self.note(f"{release.name[:12]} restarted since the last run: {', '.join(failed)}")
         if seen != proven:
             seen.write(root)
         return None
@@ -1746,7 +1771,7 @@ class Deployer:
                 _ = self.observe(release)
             except Stopped as stopped:
                 self.refuse_foreign(release)
-                write_record(self.problem, f"{release.name[:12]} had to be started again: {reason(stopped)}")
+                self.note(f"{release.name[:12]} had to be started again: {reason(stopped)}")
                 try:
                     self.restart(release, "if_down")
                 except CommandFailed as failure:
@@ -1916,13 +1941,11 @@ def main(
                 status, summary = deployer.deploy()
             except (Exception, SystemExit) as failure:  # every failure is published.
                 status, summary = "error", f"deploy failed: {reason(failure)}"
-            # What this run repaired, or what an earlier one could not publish, is told beside a failure too.
-            if deployer.problem.exists() and (told := deployer.problem.read_text()):
-                status, summary = "error", told if status == "ok" or summary in told else f"{summary}; {told}"
             if status != "ok":
+                deployer.note(summary)
+            if told := deployer.pending():  # the newest first: what made this run fail, then what it repaired
+                status, summary = "error", "; ".join(reversed(told))
                 deployer.log("deploy", "failed", reason=summary)
-                with suppress(OSError):  # a full disk must not keep the failure from being published
-                    write_record(deployer.problem, summary)
             (publish or publisher(spec, deployer=deployer))(status, summary)
             deployer.problem.unlink(missing_ok=True)
     except Exception as failure:  # its text never leaves: an AWS refusal names the account
