@@ -2,7 +2,7 @@
 
 Use --owner OWNER and repeat --repo NAME. Without --bucket, use the research
 bucket from NE_ENV_REGISTRY for the selected environment. Reads with GITHUB_TOKEN and uses
-issue_rules.check_text (Gitleaks and AGENT_PR_PRIVATE_NAMES). Only --publish
+issue_rules.check_text (Gitleaks, AGENT_PR_PRIVATE_NAMES and AGENT_PR_PRIVATE_TEXT). Only --publish
 replaces the S3 checkpoint, after the complete verdict has been published.
 """
 

@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal, cast
 
-from nousergon_lib import issue_level
+from nousergon_lib import issue_level, quotations
 
 
 class Stopped(Exception):
@@ -77,6 +77,9 @@ def check_text(text: str) -> None:
         for number, line in enumerate(text.splitlines(), 1):
             if any(pattern.search(line) for pattern in patterns):
                 found.append(f"private-name in line {number}")
+        if path := os.environ.get("AGENT_PR_PRIVATE_TEXT"):
+            private = Path(path).read_text(encoding="utf-8")
+            found.extend(f"private-quotation in line {line}" for line in quotations.quoting_lines(text, private))
     except (KeyError, OSError, ValueError, re.error, OverflowError, RecursionError, subprocess.TimeoutExpired):
         raise Stopped("failed", "scan_unavailable") from None
     if found:
