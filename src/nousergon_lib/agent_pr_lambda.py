@@ -13,8 +13,7 @@ whole minute. Who may ask is the operator's AWS setup: a role that may invoke th
     nousergon-agent-pr-call --function NAME --region REGION --role ROLE merge --repo NAME --pull N --head SHA
 
 ``review`` belongs in a second function with an App, a key and a role of its own: the modes in its App file say what
-each function may do, so the one that writes reviews can't merge and the one that merges can't review. A schedule asks
-that second function ``{"action": "approvals"}``: :mod:`nousergon_lib.owner_approval`.
+each function may do, so the one that writes reviews can't merge and the one that merges can't review.
 
 ``AGENT_PR_ALIASES`` limits callers: a JSON object that gives each alias of the function the commands it answers and how
 the branches it may push or open begin, for example ``{"leads": {"commands": ["push", "open"], "branches":
@@ -52,7 +51,7 @@ from typing import Annotated, Literal, Protocol, cast
 
 from pydantic import Base64Bytes, BaseModel, ConfigDict, Field, TypeAdapter
 
-from nousergon_lib import agent_pr, owner_approval
+from nousergon_lib import agent_pr
 from nousergon_lib.merge_policy import Family
 
 Json = dict[str, object]
@@ -104,12 +103,6 @@ class Review(BaseModel):
     body: str
 
 
-class Approvals(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    action: Literal["approvals"]
-
-
 class _IssueFields(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -155,7 +148,7 @@ class IssueBlockedBy(BaseModel):
 
 
 Issue = IssueCreate | IssueEdit | IssueComment | IssueBlockedBy
-Command = Push | Open | Merge | Review | Approvals | Issue
+Command = Push | Open | Merge | Review | Issue
 
 
 class _Request(BaseModel):
@@ -197,16 +190,14 @@ def handler(event: Json, context: _Context) -> Json:
     said = context.client_context.custom if context.client_context else None
     actor = (said or {}).get("asked_by", "unnamed")
     if not _answers(context.invoked_function_arn, asked):
-        target = {name: getattr(asked, name, None) for name in ("repo", "number" if isinstance(asked, Issue) else "head")}
+        target = {"number": getattr(asked, "number", None)} if isinstance(asked, Issue) else {"head": asked.head}
         last: Json = {"component": agent_pr.COMPONENT, "run_id": context.aws_request_id, "actor": actor, "step": "stopped",
-                      "command": asked.action, **target, "outcome": "refused", "reason": "not_for_this_caller"}
+                      "command": asked.action, "repo": asked.repo, **target, "outcome": "refused", "reason": "not_for_this_caller"}
         print(json.dumps(last), flush=True)
         return last
     # The run and the asker that every step's log line names.
     os.environ["GITHUB_RUN_ID"] = context.aws_request_id
     os.environ["GITHUB_ACTOR"] = actor
-    if isinstance(asked, Approvals):
-        return owner_approval.confirm()
     argv = [asked.action, f"--config={os.environ['AGENT_PR_CONFIG']}", f"--repo={asked.repo}"]
     if not isinstance(asked, Issue):
         argv += [f"--head={asked.head}"]

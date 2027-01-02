@@ -20,8 +20,8 @@ def _git(root: Path, *args: str) -> str:
     return subprocess.run([*git_command(root), *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
-def _vote(state: str, commit: str, login: str | None = OWNER, number: int = 1, when: str | None = None) -> dict[str, Any]:
-    return {"id": number, "submitted_at": when, "user": login and {"login": login}, "state": state, "commit_id": commit}
+def _vote(state: str, commit: str, login: str | None = OWNER) -> dict[str, Any]:
+    return {"user": login and {"login": login}, "state": state, "commit_id": commit}
 
 
 def _said(body: str, login: str | None = OWNER, app: object = None, edited: str = "T1") -> dict[str, Any]:
@@ -140,7 +140,7 @@ def test_a_pull_request_whose_text_leaves_it_to_the_owner_lands_without_them(
     _said("Do not approve head"), _said("approve head once the tests pass"),
 ])
 def test_words_that_the_owner_did_not_write_for_this_head_approve_it(comment: dict[str, Any]) -> None:
-    assert not approval.said_yes(approval.Comment.model_validate(comment), "head", OWNER)
+    assert not approval.said_yes([approval.Comment.model_validate(comment)], "head", OWNER)
 
 
 @pytest.mark.parametrize(("votes", "expected"), [
@@ -186,54 +186,10 @@ def test_a_change_that_the_reviewer_refused_is_stuck_although_the_owner_approves
 def test_a_red_line_lands_with_only_one_of_its_two_votes(github: GitHub, capsys: pytest.CaptureFixture[str]) -> None:
     owner, judge = _said(f"approve {github.heads[2]}"), _vote("APPROVED", github.heads[2], "judge[bot]")
     github.pull_request(2)
-    button, seen = _vote("APPROVED", github.heads[2], number=5), _said(approval.counts(5, github.heads[2]), "judge[bot]")
     for said, votes, expected in (([], [], "needs_review"), ([owner], [], "needs_review"), ([], [judge], "needs_approval"),
-                                  ([], [judge, button], "needs_approval"), ([seen], [button], "needs_review"),
-                                  ([seen], [judge, button], "approved"), ([owner], [judge], "approved")):
+                                  ([owner], [judge], "approved")):
         github.comments, github.reviews = said, votes
         assert _run(capsys, "--reviewer", "judge[bot]") == (int(expected != "approved"), [(2, expected)])
-
-
-YES = _said("approve head")  # at T1
-SEEN = _said("Approval 5 of head counts.\n\nWhy.", BOT, app={"slug": "bot"})
-
-
-@pytest.mark.parametrize(("votes", "comments", "expected"), [
-    ([], [], None),
-    ([], [YES], "yes"),
-    ([("APPROVED", "head", OWNER, 5, "T1")], [SEEN], "yes"),
-    # Not confirmed, or not for this.
-    ([("APPROVED", "head", OWNER, 5, "T1")], [], None),
-    ([("APPROVED", "head", OWNER, 6, "T1")], [SEEN], None),
-    ([("APPROVED", "old", OWNER, 5, "T1")], [SEEN], None),
-    ([("APPROVED", "head", "else", 5, "T1")], [SEEN], None),
-    ([("APPROVED", "old", OWNER, 5, "T1")], [_said("Approval 5 of old counts.", BOT)], None),
-    ([("APPROVED", "head", OWNER, 5, "T1")], [_said("Approval 5 of head counts.", OWNER)], None),
-    ([("APPROVED", "head", OWNER, 5, "T1")], [_said("Approval 5 of head counts.", BOT, edited="T2")], None),
-    ([("APPROVED", "head", OWNER, 5, "T1")], [_said("Quote:\nApproval 5 of head counts.", BOT)], None),
-    # Taken back: a yes in either form ends with the no after it.
-    ([("DISMISSED", "head", OWNER, 5, "T1")], [SEEN], None),
-    ([("APPROVED", "head", OWNER, 5, "T1"), ("CHANGES_REQUESTED", "head", OWNER, 6, "T2")], [SEEN, YES], "no"),
-    ([("CHANGES_REQUESTED", "head", OWNER, 6, "T1")], [YES], "no"),
-    ([("CHANGES_REQUESTED", "head", OWNER, 6, None)], [YES], "no"),
-    # And the other way round.
-    ([("CHANGES_REQUESTED", "head", OWNER, 4, "T0")], [YES], "yes"),
-    ([("CHANGES_REQUESTED", "head", OWNER, 4, "T0"), ("APPROVED", "head", OWNER, 5, "T1")], [SEEN], "yes"),
-    ([("CHANGES_REQUESTED", "old", OWNER, 4, "T2")], [YES], "yes"),
-])
-def test_the_owners_last_word_is_not_what_counts(
-        votes: list[tuple[str, str, str, int, str | None]], comments: list[dict[str, Any]], expected: str | None) -> None:
-    def get(path: str) -> tuple[object, str]:
-        return ([_vote(*vote) for vote in votes] if "/reviews" in path else comments), ""
-
-    assert approval.owner_says(get, "o/r", 1, "head", OWNER, [BOT]) == expected
-
-
-def test_a_change_that_the_owner_sent_back_lands(github: GitHub, capsys: pytest.CaptureFixture[str]) -> None:
-    github.pull_request(1)
-    github.reviews = [_vote("CHANGES_REQUESTED", github.heads[1], when="T2")]
-    github.comments = [_said(f"approve {github.heads[1]}")]
-    assert _run(capsys) == (1, [(1, "needs_approval")])
 
 
 def test_a_merge_group_checks_every_pull_request_it_would_land(

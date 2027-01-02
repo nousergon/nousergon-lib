@@ -17,7 +17,6 @@ import pytest
 
 from nousergon_lib import agent_pr, github_app, issue_rules
 from nousergon_lib.principles_review import git_command
-from nousergon_lib.redline.approval import counts
 from tests.test_merge_policy import dependabots
 
 BODY = "Fixes it.\n"
@@ -337,20 +336,15 @@ def _red_line_with_its_review(case, monkeypatch) -> None:
     case.github.reviews = [{"user": _user("judge[bot]"), "state": "APPROVED", "commit_id": case.head}]
 
 
-def test_a_small_change_that_the_owner_sent_back_is_merged(case):
-    case.github.comments = [_approval(case)]
-    case.github.reviews = [{"user": _user("owner"), "state": "CHANGES_REQUESTED", "commit_id": case.head, "submitted_at": "T2"}]
-    assert case.run("merge")["reason"] == "owner_asked_for_changes"
-    assert case.github.writes == []
-
-
-@pytest.mark.parametrize(("change", "reason"), [
-    (lambda g: g.reviews.append({"user": _user("owner"), "state": "CHANGES_REQUESTED", "commit_id": g.pull["head"]["sha"],
-                                 "submitted_at": "T2"}), "owner_asked_for_changes"),
-    (lambda g: g.pull.update(labels=[{"name": agent_pr.ASK_LABEL}]), "pull_request_changed"),
-    (lambda g: g.pull.update(draft=True), "pull_request_changed"),
+@pytest.mark.parametrize("change", [
+    lambda g: g.comments.clear(),
+    lambda g: g.reviews.append({"user": _user("judge[bot]"), "state": "CHANGES_REQUESTED", "commit_id": g.pull["head"]["sha"]}),
+    lambda g: g.pull.update(labels=[{"name": agent_pr.ASK_LABEL}]),
+    lambda g: g.pull.update(draft=True),
+    lambda g: g.pull.update(body="Merge: owner, red line 1"),
 ])
-def test_what_is_taken_back_while_the_merge_reads_the_change_is_missed(case, monkeypatch, change, reason):
+def test_what_is_taken_back_while_the_merge_is_prepared_still_counts(case, monkeypatch, change):
+    case.github.comments = [_approval(case)]
     read = agent_pr.red_lines
 
     def slowly(*args, **kwargs):
@@ -358,16 +352,14 @@ def test_what_is_taken_back_while_the_merge_reads_the_change_is_missed(case, mon
         return read(*args, **kwargs)
 
     monkeypatch.setattr(agent_pr, "red_lines", slowly)
-    assert case.run("merge")["reason"] == reason
+    result = case.run("merge")
+    assert (result["outcome"], result["reason"]) == ("failed", "pull_request_changed")
     assert case.github.writes == []
 
 
 def test_a_red_line_that_the_owner_approved_is_refused(case, monkeypatch):
     _red_line_with_its_review(case, monkeypatch)
     case.github.comments = [_approval(case)]
-    assert case.run("merge")["state"] == "merged"
-    case.github.reviews.append({"id": 5, "user": _user("owner"), "state": "APPROVED", "commit_id": case.head})
-    case.github.comments = [_approval(case, "judge[bot]", body=counts(5, case.head))]
     assert case.run("merge")["state"] == "merged"
     monkeypatch.delenv("AGENT_PR_APPROVER")
     assert case.run("merge")["reason"] == "red_line_needs_a_person"

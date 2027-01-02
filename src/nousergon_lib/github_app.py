@@ -498,17 +498,12 @@ def mode_token(config: CredentialConfig, mode: str, repo: str) -> str:
     return _provider_token(config, {str(name): str(level) for name, level in grant.permissions.items()}, repo)
 
 
-def organization_token(config: CredentialConfig, permission: str) -> str:
-    """An installation token that may read one thing of the organization itself, and nothing in a repository."""
-    return _provider_token(config, {permission: "read"}, None)
-
-
-def _provider_token(config: CredentialConfig, permissions: dict[str, str], repo: str | None) -> str:
+def _provider_token(config: CredentialConfig, permissions: dict[str, str], repo: str) -> str:
     """The one caller of the credential provider (SSM key read, JWT signing, HTTP mint, response
     parse): a token, or a :class:`GitHubAppTokenError` with a sanitized pair.
 
     Total by construction: it catches every ``Exception``, so no provider failure reaches either
-    entry point (the helper, :func:`mode_token` or :func:`organization_token`) untyped. The reason is chosen by exception class
+    entry point (the helper or :func:`mode_token`) untyped. The reason is chosen by exception class
     only (:func:`_failure_reason`), never by its text, and the new error carries no provider text
     and no cause (``from None``). Signals that are only ``BaseException`` pass through.
     """
@@ -517,7 +512,7 @@ def _provider_token(config: CredentialConfig, permissions: dict[str, str], repo:
             ssm_prefix=config.ssm_prefix,
             region=config.region,
             permissions=permissions,
-            repositories=None if repo is None else [repo],
+            repositories=[repo],
             owner=config.owner,
         )
     except Exception as exc:  # noqa: BLE001 -- the total boundary; classified by class below
