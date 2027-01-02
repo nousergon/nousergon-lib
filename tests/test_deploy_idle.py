@@ -144,7 +144,8 @@ def test_a_run_with_work_to_do_is_skipped(settled: Path, tmp_path: Path, monkeyp
     elif change == "open activation":
         _ = (settled / "activation.json").write_text("{}")
     elif change == "unpublished problem":
-        _ = (settled / "problem.txt").write_text("a worker restarted")
+        (settled / "problems").mkdir()
+        _ = (settled / "problems/1.txt").write_text("a worker restarted")
     elif change == "worker hangs":
         (tmp_path / "hung").touch()
     elif change == "another process answers":

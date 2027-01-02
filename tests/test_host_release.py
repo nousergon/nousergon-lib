@@ -5,6 +5,7 @@
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -458,7 +459,7 @@ def test_an_error_that_could_not_be_stored_is_kept_and_stored_by_the_next_run(
     host = Host(tmp_path)
     host.fail_once, aws.failing = {" fetch "}, {service}
     assert host.main() == 1
-    assert host.deployer().problem.exists()
+    assert host.deployer().pending()
     out, err = capfd.readouterr()
     assert PRIVATE not in out + err + caplog.text
     assert "ReadTimeoutError at test_host_release.py:" in out + caplog.text
@@ -2447,7 +2448,7 @@ def test_what_systemd_loaded_is_read_after_a_reload_and_must_be_the_release_file
     control.mkdir()
     shutil.copy(host.units_dir / HEALTH_TIMER, control)
     _ = host.deployer().tend(host.root / "releases" / host.commit)
-    assert "has not loaded this release's unit file" in host.deployer().problem.read_text()
+    assert "has not loaded this release's unit file" in host.deployer().pending()[-1]
 
 
 def test_a_worker_that_restarts_between_runs_turns_each_of_those_runs_red(tmp_path: Path, aws: Aws) -> None:
@@ -2729,11 +2730,11 @@ def test_a_run_that_stops_or_fails_at_any_step_is_completed_by_the_next_runs(
     assert last > 10 and len(aws.stored) == len(aws.metric) == 1
     for stop_at in range(1, last + 1):
         host = interrupted(str(stop_at))
-        kept = host.deployer().problem.exists()
+        kept = bool(host.deployer().pending())
         codes = [host.main(), host.main()]
         assert host.state() in ended, (stop_at, host.calls)
         held = host.held(host.commit)
-        assert codes[1] == held and not host.deployer().problem.exists(), stop_at
+        assert codes[1] == held and not host.deployer().pending(), stop_at
         assert "error" in aws.stored or not (kept or held or start is repairing), stop_at
         assert 0 in aws.metric or not (kept or held or start is repairing), stop_at
     assert PRIVATE not in "".join(capfd.readouterr())
@@ -3145,6 +3146,45 @@ def test_a_held_release_pruned_from_releases_is_still_refused(tmp_path: Path) ->
     shutil.rmtree(host.root / "releases" / B)
     assert host.deploy() == ("error", "0", A)
     assert not any("--render" in line for line in host.calls) and not (host.root / "releases" / B).exists()
+
+
+def _told(host: Host) -> str:
+    """What one failed run publishes."""
+    told: list[str] = []
+    assert deploy.main(host.config, publish=lambda status, summary: told.append(f"{status}: {summary}"), deployer=host.deployer()) == 1
+    return told[0]
+
+
+def test_a_repair_or_a_fault_is_forgotten_when_a_later_one_comes_before_it_was_published(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+
+    def refuse(*_: str) -> None:
+        raise OSError
+
+    (host.units_dir / host.timer).unlink()
+    assert deploy.main(host.config, publish=refuse, deployer=host.deployer()) == 1
+    for step in (" fetch ", " qualify"):
+        host.commit, host.fail = B, {step}
+        assert deploy.main(host.config, publish=refuse, deployer=host.deployer()) == 1
+    _ = (host.root / "problem.txt").write_text("an older version's note")
+    host.commit, host.fail = A, set()
+    told = _told(host).removeprefix("error: ").split("; ")
+    assert len(told) == 4 and told[0] == "deploy failed: qualification command 1 exited 1"
+    assert "deploy failed: CommandFailed" in told[1] and told[2].startswith(f"{A[:12]} reinstalled after ")
+    assert told[3] == "an older version's note" and host.published() == ["ok"]
+
+
+def test_a_note_that_cannot_be_read_is_removed_untold(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+    (unread := host.root / "problems/1.txt").mkdir(parents=True)
+    _ = (beside := host.root / "problem-backup.txt").write_text("an operator's own file")
+    (host.units_dir / host.timer).unlink()
+    assert re.fullmatch(rf"error: {A[:12]} reinstalled after [^;]*; 1.txt cannot be read: [^;]*", _told(host))
+    unread.rmdir()
+    _ = unread.write_text("a worker restarted")
+    assert _told(host) == "error: a worker restarted" and host.published() == ["ok"] and beside.exists()
 
 
 @pytest.mark.parametrize("busy", [3, 99], ids=["answers in time", "never answers"])
