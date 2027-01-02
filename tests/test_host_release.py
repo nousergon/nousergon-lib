@@ -337,6 +337,8 @@ class Host:
             _ = path.write_text(json.dumps(pin))
         elif "rev-parse" in argv:
             return self.commit
+        elif "-c" in argv and "importlib.metadata" in argv[-2]:  # what the lock has installed
+            return str(json.loads((self.checkout / self.config_path).read_text())["version"])
         elif argv[1:3] == ["-m", "venv"]:
             (Path(argv[3]) / "bin").mkdir(parents=True)
         elif argv[0] == "timeout" and "preflight" in self.pin_extra:  # an admission check, run for real

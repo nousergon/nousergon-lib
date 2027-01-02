@@ -56,7 +56,6 @@ import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Annotated, Final, Protocol, cast
 
@@ -67,6 +66,11 @@ from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.github_http import api_json
 from nousergon_lib.host_release import Refused, download, release_asset_url
 from nousergon_lib.merge_policy import COMPLEXITY_LABEL_PREFIX
+from nousergon_lib.newest_release import Failed, Json, github_release_repo, moved_release_line, version_key
+from nousergon_lib.newest_release import matches_version as _matches_version
+from nousergon_lib.newest_release import obj as _obj
+from nousergon_lib.newest_release import rows as _rows
+from nousergon_lib.newest_release import when as _when
 from nousergon_lib.yaml_strict import safe_load_unique
 
 COMPONENT: Final = "release-follow"
@@ -75,10 +79,6 @@ BRANCH_PREFIX: Final = "release-follow/"
 PYPI_JSON: Final = "https://pypi.org/pypi/{package}/json"
 #: A backstop on release pages read to find when a pin fell behind: 1,000 releases.
 MAX_RELEASE_PAGES: Final = 10
-RELEASE_LINE: Final = re.compile(r"^(?P<lead>[ \t]*release:[ \t]*)(?P<body>\{.*?\})[ \t]*$", re.MULTILINE)
-#: PEP 440 post releases only: digits and dots, then optionally `.post` and a number. Other PEP 440 forms
-#: (pre-releases, dev releases, local versions) are refused.
-VERSION: Final = re.compile(r"(?P<release>[0-9]+(?:\.[0-9]+)*)(?:\.post(?P<post>[0-9]+))?")
 
 #: Starts the title of a proposal this follower closed. One closed under any other title was declined by a person.
 REPLACED: Final = "replaced by: "
@@ -89,20 +89,11 @@ MERGEABLE_SECONDS: Final = 5
 TESTING: Final = timedelta(hours=1)
 LOW: Final = f"{COMPLEXITY_LABEL_PREFIX}low"
 
-Json = dict[str, object]
 FetchJson = Callable[[str], object]
 Fetch = Callable[[str], bytes]
 Compile = Callable[[Path, Path, str, str], bytes]
 OpenPull = Callable[[str, str, str], bool]
 MergePull = Callable[[int, str], bool]
-
-
-class Failed(Exception):
-    """This product's follow stops here. ``reason`` is a fixed code, safe to log."""
-
-    def __init__(self, reason: str) -> None:
-        super().__init__(reason)
-        self.reason = reason
 
 
 class Function(BaseModel):
@@ -168,53 +159,11 @@ class Newest:
     behind_since: datetime | None
 
 
-def version_key(version: str) -> tuple[tuple[int, ...], int]:
-    found = VERSION.fullmatch(version)
-    if not found:
-        raise Failed("version_not_numeric")
-    release = tuple(int(part) for part in found["release"].split("."))
-    post = found["post"]
-    return release, int(post) if post is not None else -1
-
-
-def _obj(value: object) -> Json:
-    if not isinstance(value, dict):
-        raise Failed("answer_malformed")
-    return cast(Json, value)
-
-
-def _rows(value: object) -> list[Json]:
-    if not isinstance(value, list):
-        raise Failed("answer_malformed")
-    return [_obj(row) for row in cast(list[object], value)]
-
-
-def _when(value: object) -> datetime:
-    if not isinstance(value, str):
-        raise Failed("answer_malformed")
-    return datetime.fromisoformat(value)
-
-
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
 # ── the newest release ───────────────────────────────────────────────────────
-
-
-def github_release_repo(template: str, package: str) -> tuple[str, re.Pattern[str]]:
-    """The ``owner/name`` a release URL template downloads from, and its tag as a pattern on the version."""
-    filled = template.format(package=package, version="{version}", asset="{asset}")
-    found = re.fullmatch(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/releases/download/([^/]*)/\{asset\}",
-                         filled)
-    if not found or found[2].count("{version}") != 1:
-        raise Failed("release_url_template_not_a_github_release")
-    before, _, after = found[2].partition("{version}")
-    return found[1], re.compile(re.escape(before) + r"(?P<version>.+)" + re.escape(after))
-
-
-def _matches_version(version: str, pattern: str | None) -> bool:
-    return VERSION.fullmatch(version) is not None and (pattern is None or fnmatchcase(version, pattern))
 
 
 def newest_github(github: GitHub, deploy: host_deploy.Deploy, fetch: Fetch, *, pattern: str | None = None) -> Newest:
@@ -295,23 +244,6 @@ def compile_lock(root: Path, lock_path: Path, package: str, version: str) -> byt
 
 
 # ── the pin ──────────────────────────────────────────────────────────────────
-
-
-def moved_release_line(text: str, version: str, lock_sha256: str) -> str:
-    """The file with only its `release:` line's version and lock_sha256 changed. The line must be one JSON object
-    written as this writes it, so nothing else on it is reformatted."""
-    found = list(RELEASE_LINE.finditer(text))
-    if len(found) != 1:
-        raise Failed("release_line_not_found_once")
-    try:
-        release = _obj(json.loads(found[0]["body"]))
-    except json.JSONDecodeError:
-        raise Failed("release_line_not_json") from None
-    if json.dumps(release, separators=(", ", ": ")) != found[0]["body"]:
-        raise Failed("release_line_not_canonical_json")
-    release |= {"version": version, "lock_sha256": lock_sha256}
-    line = found[0]["lead"] + json.dumps(release, separators=(", ", ": "))
-    return text[: found[0].start()] + line + text[found[0].end():]
 
 
 def _load(path: Path, text: str | None = None) -> host_deploy.Deploy:

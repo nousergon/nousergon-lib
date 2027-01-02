@@ -33,6 +33,8 @@ class Host:
         #: The readiness report exits 1, printing what is not ready.
         self.not_ready = False
         self.tree = "a" * 40
+        #: The version that the lock installs; empty: the one that the configuration names.
+        self.installs = ""
         self.calls: list[str] = []
         self.slept: list[float] = []
         self.unit_content = {
@@ -73,6 +75,8 @@ class Host:
             _ = self.write(self.root / "source/example")
         elif "rev-parse" in argv:
             return self.tree
+        elif "-c" in argv and "importlib.metadata" in argv[-2]:  # what the lock has installed
+            return self.installs or str(self.block["release"]["version"])
         elif "venv" in argv:  # a host builds with `-m venv`, the check with uv
             (Path(argv[-1]) / "bin").mkdir(parents=True, exist_ok=True)
         elif argv[0] == "systemctl":
@@ -124,6 +128,15 @@ def test_a_product_deploys_from_its_section_and_static_units_alone(host: Host, t
     assert f"{release}/config/probe --ready" in host.calls
     own_check = f"{release}/venv/bin/python -I -m nousergon_lib.host_deploy --config {release}/config/config.yaml check"
     assert any(call.startswith("setpriv ") and call.endswith(own_check) for call in host.calls)
+
+
+def test_a_lock_that_installs_another_version_is_published_as_the_one_the_file_names(host: Host, tmp_path: Path) -> None:
+    host.block["package"] = "example"
+    running = host_deploy.load(host.write(tmp_path / "bootstrap"))
+    host.installs = "0.9"
+    with pytest.raises(host_release.Refused, match="installs another version"):
+        _ = host.deploy(running)
+    assert not (host.root / "current").exists()
 
 
 def test_a_running_deployer_moves_to_a_release_whose_worker_and_keys_it_does_not_know(
