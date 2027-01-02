@@ -100,6 +100,7 @@ All are under `nousergon_lib`. This list says what each is for. How to use one, 
 - `healthchecks` †: Keep the checks at Healthchecks, the outside watcher of silent jobs, as one list declares.
 - `open_asks` †: Close the GitHub issues that have met their own closing condition, and list the other asks.
 - `public_texts` †: Scan public GitHub issues, pulls and comments for private text. Recheck outstanding findings across repository renames and owner changes while GitHub still resolves the old full name.
+- `quotations`: Find or take out what a text quotes from a private one.
 
 ### AWS and hosts
 
