@@ -4,8 +4,9 @@
     python -m nousergon_lib.quotations PRIVATE [--known FILE] --hide < TEXT   the text, with [private] in their place
 
 :data:`RUN` words in a row are a quotation. Only letters and digits count, without case and accents, so a comment over several
-lines is one too, and so is a word with its hyphen gone. A heading or the same thought in other words isn't found. The words of the public ``review-rubric.md`` are free,
-and so are those of ``--known``, such as the lines that a change takes away. Nothing of the private text is ever printed.
+lines is one too, and so is a word with its hyphen gone. A heading or the same thought in other words isn't found. The words of the
+public ``review-rubric.md`` are free, and so are those of ``--known``, such as the lines that a change takes away. Nothing of
+the private text is ever printed.
 A file or a text that can't be read as UTF-8, and an empty private file, are an error (exit 2), never a clean text.
 """
 
@@ -14,6 +15,7 @@ from __future__ import annotations
 import argparse
 import sys
 import unicodedata
+from bisect import bisect_left
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 
@@ -48,28 +50,44 @@ class Words:
         self.letters = "".join(letters)
         self.bounds = frozenset(self.starts), frozenset(self.ends)
 
-    def runs(self) -> set[str]:
-        last = len(self.starts) - RUN + 1
-        return {self.letters[self.starts[first]:self.ends[first + RUN - 1]] for first in range(last)}
+    def shared(self, other: Words) -> Iterator[tuple[int, int]]:
+        """Where the other text has :data:`RUN` words or more of this one. Each run is followed as far as it goes, and it has as
+        many words as the text that parts it more often, so a hyphen more or less at any place hides nothing.
+        """
+        begins: dict[str, list[int]] = {}
+        for first, start in enumerate(self.starts):
+            begins.setdefault(self.letters[start:start + RUN], []).append(first)
+        ends = other.bounds[1]
+        for number, at in enumerate(other.starts):
+            for first in begins.get(other.letters[at:at + RUN], ()):
+                shift, longest = at - self.starts[first], 0
+                for last in range(first, len(self.starts)):
+                    end = self.ends[last] + shift
+                    if not other.letters.startswith(self.letters[self.starts[last]:self.ends[last]], self.starts[last] + shift):
+                        break
+                    if end in ends and max(last - first, bisect_left(other.ends, end) - number) + 1 >= RUN:
+                        longest = end
+                if longest:
+                    yield at, longest
 
-    def find(self, run: str) -> Iterator[tuple[int, int]]:
-        """Where the text has these words, whole words alone. How they are parted inside doesn't matter."""
+    def has(self, run: str) -> bool:
+        """Whether the text has these words, whole words alone. How they are parted inside doesn't matter."""
         starts, ends = self.bounds
         at = self.letters.find(run)
-        while at >= 0:
-            if at in starts and at + len(run) in ends:
-                yield self.places[at], self.places[at + len(run) - 1] + 1
+        while at >= 0 and not (at in starts and at + len(run) in ends):
             at = self.letters.find(run, at + 1)
+        return at >= 0
 
 
 def quotations(text: str, private: str, known: str = "") -> list[tuple[int, int]]:
     """Where each quotation starts and ends."""
-    runs = Words(private).runs()
-    if not runs:
+    source, checked = Words(private), Words(text)
+    if len(source.starts) < RUN:
         raise ValueError("the private text is too short to be quoted")
     rubric = Path(__file__).with_name("review-rubric.md").read_text(encoding="utf-8")
-    free, checked = [Words(rubric), Words(known)], Words(text)
-    hits = [hit for run in runs if not any(any(shared.find(run)) for shared in free) for hit in checked.find(run)]
+    free = Words(rubric), Words(known)
+    hits = [(checked.places[start], checked.places[end - 1] + 1) for start, end in source.shared(checked)
+            if not any(words.has(checked.letters[start:end]) for words in free)]
     found: list[tuple[int, int]] = []
     for start, end in sorted(hits):
         if found and start < found[-1][1]:

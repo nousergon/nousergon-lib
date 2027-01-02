@@ -40,6 +40,17 @@ def test_a_sentence_written_with_other_marks_gets_out(other):
     assert quotations.hide(f"So {other}!", private) == "So [private]!"
 
 
+@pytest.mark.parametrize(("private", "other"), [
+    ("Re-paint each wall of the boat-house green to-day", "Repaint each wall of the boat-house green today"),
+    ("Re-paint each wall of the boathouse green to-day", "Repaint each wall of the boat-house green today"),
+    ("Repaint each wall of the boathouse today", "Re-paint each wall of the boat-house to-day"),
+    ("In-side the barn paint each wall light-green to-night", "Inside the barn paint each wall light-green tonight"),
+])
+def test_a_sentence_parted_at_other_places_gets_out(private, other):
+    filler = "Nothing else is private in this made up text."
+    assert quotations.hide(f"So {other}, yes.", f"{filler} {private}. {filler}") == "So [private], yes."
+
+
 def test_the_opposite_sentence_frees_a_quotation_or_is_taken_for_one():
     private, opposite = ("lock each door of the old barn tonight", "unlock each door of the old barn tonight")
     assert quotations.hide(private, private, known=opposite) == "[private]"
