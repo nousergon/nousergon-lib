@@ -154,6 +154,10 @@ def _authorize_query(action: int, target: str | None, *_args: object) -> int:
     return sqlite3.SQLITE_DENY
 
 
+#: A comma that groups thousands. SQLite writes a number in a text without it, a page with it.
+_GROUP = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
+
+
 def _number(value: object) -> _Number:
     if not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError("query must return a finite number")
@@ -165,7 +169,7 @@ def _compare(figure: _Figure, shown: str, row: tuple[object, ...]) -> tuple[bool
     if figure.unit == "text":
         if not isinstance(row[0], str):
             raise ValueError("query must return text")
-        return shown == row[0], shown, row[0]
+        return _GROUP.sub("", shown) == _GROUP.sub("", row[0]), shown, row[0]
     if figure.unit == "fraction":
         expected = None if all(part is None for part in row) else [_number(part) for part in row]
         match = _FRACTION.fullmatch(shown)

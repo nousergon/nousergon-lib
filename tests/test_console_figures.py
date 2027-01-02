@@ -127,6 +127,12 @@ def test_a_label_with_a_colon_is_not_mistaken_for_its_prefix(console):
     assert (row["label"], row["outcome"]) == ("Shipru", "unread")
 
 
+def test_a_number_in_a_text_is_wrong_only_for_its_thousands_commas(console):
+    console.text["index.md"] = tiles(("Figure", "at least 1,007,895 MiB"))
+    assert console.run(figure("SELECT 'at least 1007895 MiB'", unit="text")) == 0
+    assert console.run(figure("SELECT 'at least 1007896 MiB'", unit="text")) == ATTENTION_EXIT
+
+
 def test_colons_and_brackets_inside_text_are_compared_whole(console):
     console.text["index.md"] = tiles(("Figure", "status: [waiting] (green)"))
     assert console.run(figure("SELECT 'status: [waiting] (green)'", unit="text")) == 0
