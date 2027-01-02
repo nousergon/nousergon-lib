@@ -297,6 +297,22 @@ def test_missing_data_never_reads_as_healthy(days, state):
     assert _grade(*days).state == state
 
 
+FINE, BROKE = Counts(due=1, good=1), Counts(due=1, bad=1)
+
+
+@pytest.mark.parametrize("days, recent, repaired", [
+    ([BROKE, FINE, FINE], 2, True),
+    ([BROKE, FINE, FINE], None, False),  # the setting is off
+    ([FINE, BROKE, FINE], 2, False),
+    ([BROKE, FINE, Counts(due=1)], 2, False),  # the newest run has no result
+    ([BROKE, FINE, None], 2, False),  # the newest day was not measured
+    ([BROKE, Counts(), Counts()], 2, False),  # nothing ran since
+])
+def test_a_repaired_job_alarms_for_weeks_or_a_broken_one_looks_repaired(days, recent, repaired):
+    rows = {day: Row("s", counts) for day, counts in zip(D, days) if counts is not None}
+    assert success_share.recovered(rows, 0.99, D[: len(days)], recent) is repaired
+
+
 @given(st.lists(st.builds(Counts, due=st.integers(0, 300), good=st.integers(0, 300), bad=st.integers(0, 9)), min_size=1, max_size=9))
 def test_nothing_short_of_every_run_reads_as_100_percent(days):
     result = _grade(*days)
@@ -388,16 +404,17 @@ def test_a_rerun_of_the_check_changes_nothing_and_one_unreadable_component_does_
         monkeypatch.setenv(name, "example")
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
     config = tmp_path / "config.yaml"
-    config.write_text(yaml.safe_dump({
+    settings = {
         "check_id": "success-share", "bucket": "example-bucket", "cadence_minutes": 1440, "grace_minutes": 60,
         "target": 0.99, "components": {
             "links": {"owner": "web", "repository": "acme/widgets", "workflow": "links.yml"},
-            "report": {"owner": "reports", "timer": "report.timer"}}}))
+            "report": {"owner": "reports", "timer": "report.timer"}}}
     with mock_aws():
         s3 = boto3.client("s3")
         s3.create_bucket(Bucket="example-bucket")
         found = []
-        for _ in range(2):
+        for more in {}, {}, {"recent_days": 1}:
+            config.write_text(yaml.safe_dump({**settings, **more}))
             assert success_share.main(["--config", str(config), "--publish"]) == 1
             rows = json.loads(s3.get_object(
                 Bucket="example-bucket", Key="ops/checks/success-share/components.json")["Body"].read())["rows"]
@@ -405,6 +422,7 @@ def test_a_rerun_of_the_check_changes_nothing_and_one_unreadable_component_does_
                 Bucket="example-bucket", Key="ops/checks/success-share/latest.json")["Body"].read())
             found.append([{key: value for key, value in row.items() if key != "as_of"} for row in rows])
     assert found[0] == found[1]
+    assert found[2] == [{**found[0][0], "state": "ok"}, found[0][1]]  # the failure is two days old
     links, report = found[0]
     assert (links["state"], links["share"], links["good"], links["bad"], links["owner"]) == ("attention", 66.66, 2, 1, "web")
     assert (report["state"], report["share"]) == ("unknown", None)

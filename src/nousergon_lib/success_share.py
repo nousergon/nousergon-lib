@@ -39,6 +39,11 @@ A run that the end of its boot cut off failed.
 - ``attention``: it misses the target whatever the missing ones did.
 - ``unknown``: anything else, with a day that was not measured, or with nothing measured.
 
+One failed run of a daily job keeps the share below 99% for ``window_days``, long after its repair, and nobody can do anything
+about it. With ``recent_days`` set, a component below the target is ``attention`` only while its share of those last days is below
+it, too (a short window next to the long one, as Google's SRE workbook does for alerts on a service's target). Otherwise it is
+``ok`` and its detail says both. Without the setting the long window alone decides.
+
 Counting starts with a component's first run. The day a schedule changes, only the runs found are
 counted, not those that should have been. ``--days`` (default 3) is how many finished days each run
 reads again, so a rerun later than that is not seen; after a longer outage, start the unit once
@@ -170,6 +175,8 @@ class Config(CheckSettings):
     #: The one place the target is written.
     target: Annotated[float, Field(gt=0, le=1)]
     window_days: Annotated[int, Field(ge=1, le=366)] = 28
+    #: The short window that must miss the target as well. At least as long as the job's own interval, or it has no run to grade.
+    recent_days: Annotated[int, Field(ge=1, le=366)] | None = None
     components: dict[Name, Component] = Field(min_length=1)
     #: ``fnmatch`` patterns of the files that releases install; ``*`` crosses folders. Empty turns this part off.
     releases: list[Annotated[str, StringConstraints(min_length=1)]] = Field(default_factory=list)
@@ -185,6 +192,8 @@ class Config(CheckSettings):
 
     @model_validator(mode="after")
     def _excused_need_releases(self) -> Config:
+        if self.recent_days is not None and self.recent_days >= self.window_days:
+            raise ValueError("recent_days must be shorter than window_days")
         if self.not_counted and not self.releases:
             raise ValueError("not_counted needs releases: without them nothing is known to be installed")
         if UNDECLARED in self.components:
@@ -614,6 +623,11 @@ def grade(rows: Mapping[date, Row], target: float, window: Sequence[date]) -> Gr
     return Grade(state, good * 10_000 // total / 100, good, bad, missing, rerun, unmeasured)
 
 
+def recovered(rows: Mapping[date, Row], target: float, window: Sequence[date], recent_days: int | None) -> bool:
+    """Whether the last ``recent_days`` of ``window`` are fully known and meet ``target`` by themselves. Pure."""
+    return recent_days is not None and grade(rows, target, window[-recent_days:]).state == "ok"
+
+
 def _describe(result: Grade, target: float, owner: str) -> str:
     if result.share is None:
         return f"no run found yet; owner {owner}"
@@ -696,6 +710,8 @@ def measure(config: Config, days: int, publish: bool, now: datetime) -> list[Mea
     for name, component in config.components.items():
         result = grade(rows[name], config.target, window)
         state, detail = result.state, _describe(result, config.target, component.owner)
+        if state == "attention" and recovered(rows[name], config.target, window, config.recent_days):
+            state, detail = "ok", f"{detail}; repaired: the last {config.recent_days} days meet the target"
         if name in failed:
             state, detail = "unknown", f"its record could not be read: {failed[name]}; {detail}"
         measured.append(Measurement(key=name, state=state, detail=detail, observed_at=now, max_age=MAX_AGE, final_at=end))
