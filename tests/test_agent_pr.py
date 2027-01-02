@@ -774,6 +774,9 @@ def issue(tmp_path, monkeypatch, capsys):
         if path == "/repos/acme/plans/issues/8/sub_issues?per_page=100":
             assert method == "GET" and run.children is not None
             return run.children, ""
+        if path.startswith(f"{ISSUES}/7/dependencies/blocked_by?per_page=100"):
+            page = run.blockers[int(path[-1]) - 1 if "&page=" in path else 0]
+            return page, f'<{ISSUES}/7/dependencies/blocked_by?per_page=100&page=2>; rel="next"' if page is run.blockers[0] else ""
         result = github(method, path, token, body)
         if path == MILESTONES:
             return {"number": 3}, ""
@@ -817,6 +820,7 @@ def issue(tmp_path, monkeypatch, capsys):
     run.read_tokens = run.parent_reads = 0
     run.parent = {"id": 800, "sub_issues_summary": {"total": 99}}
     run.children = None
+    run.blockers = [[{"id": 1}], [{"id": 80}]]
     run.current = {"state": "open", "body": BODY, "parent_issue_url": f"https://api.github.com{ISSUES}/8"}
     monkeypatch.delenv("AGENT_PR_REASON_REPOSITORIES", raising=False)
     run.contents = {"": []}
@@ -1008,6 +1012,17 @@ def test_issue_blocker_id_comes_from_the_named_repository(issue):
     assert writes == [("POST", f"{ISSUES}/7/dependencies/blocked_by", {"issue_id": 800})]
 
 
+@pytest.mark.parametrize(("blockers", "reason"), [
+    ([[{"id": 1}], [{"id": 80}]], None), ([[{"id": 1}], [{"id": 2}]], "github_http_422"), ([{}, []], "github_http_422"),
+])
+def test_a_link_that_exists_fails_or_another_refusal_passes(issue, blockers, reason):
+    issue.failed_link, issue.blockers = f"{ISSUES}/7/dependencies/blocked_by", blockers
+    result, writes = issue("issue-blocked-by", "--number=7", "--by=8")
+    assert (result["outcome"], result.get("reason"), result.get("already")) == (
+        ("failed", reason, None) if reason else ("ok", None, True))
+    assert len(writes) == 1
+
+
 @pytest.mark.parametrize("option", ["--milestone=New", "--state=closed"])
 def test_issue_edit_does_not_write_for_a_malformed_issue(issue, option):
     result, writes = issue("issue-edit", "--number=6", option)
@@ -1066,6 +1081,14 @@ def test_a_label_alone_skips_the_files_check(issue, body):
     result, writes = issue("issue-edit", "--number=7", "--label-add=ready:shipru")
     assert (result["outcome"], result["reason"]) == ("refused", "files_not_paths")
     assert not writes
+
+
+@pytest.mark.parametrize(("paths", "reason"), [("src\n", None), ("", "files_not_paths")])
+def test_the_line_above_a_signature_is_read_as_a_path(issue, paths, reason):
+    issue.contents["src"] = []
+    result, _ = issue(*READY, body=f"{CASES}## Files\n{paths}---\n_Written by a program_")
+    assert result.get("reason") == reason
+    assert issue.reads == ["", "src"][:1 + bool(paths)]
 
 
 @pytest.mark.parametrize(("answer", "outcome", "reason"), [
