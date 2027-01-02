@@ -30,7 +30,7 @@ first line is ``PASS at head SHA``, by a person who can write to the repository 
 the agent needs no login. It only adds commits: to a new branch that shares its history with ``main``, or on top of what
 the branch has. It takes no branch outside :data:`AGENT_BRANCHES`, so never ``main``, and no change to a workflow.
 
-``merge`` refuses every change for which the approver asked for changes at this commit and hasn't approved it since. It
+``merge`` reads last what people can take back, and refuses when they did so meanwhile. It refuses every change for which the approver asked for changes at this commit and hasn't approved it since. It
 lands exactly the commit it was given, by the branch's merge queue or by squash. It refuses when the
 head moved, a check is not green, the pull request is a draft, the change can't be classified, or the review it needs has
 not passed this commit. It never approves, and never asks GitHub to bypass a rule.
@@ -80,7 +80,15 @@ from nousergon_lib import github_app, github_http
 from nousergon_lib.github_app import CredentialConfig, CredentialError, mode_token
 from nousergon_lib.github_http import api_json
 from nousergon_lib.issue_rules import Stopped, check_start, check_text
-from nousergon_lib.merge_policy import Family, complexity_at, may_judge, review_required, reviewed_at, reviewers
+from nousergon_lib.merge_policy import (
+    Complexity,
+    Family,
+    complexity_at,
+    may_judge,
+    review_required,
+    reviewed_at,
+    reviewers,
+)
 from nousergon_lib.merge_queue import active_merge_queue, required_contexts
 from nousergon_lib.principles_review import git_command
 from nousergon_lib.redline import classify_change, declared, lines_of, policy_at
@@ -388,10 +396,10 @@ def _enqueue(repo: Repository, pull: Json, head: str) -> Json:
     return {"state": "enqueued", "merge_action": "merge_queue"}
 
 
-def submit_merge(repo: Repository, pull: Json, head: str) -> Json:
+def submit_merge(repo: Repository, pull: Json, head: str, *, queue: bool) -> Json:
     """Hand GitHub the exact commit: to the branch's merge queue, or merged by squash. GitHub refuses if
     the head moved, and applies every branch rule."""
-    if active_merge_queue(repo.full_name, api=repo.get) is not None:
+    if queue:
         return _enqueue(repo, pull, head)
     how: Json = {"merge_action": "direct_merge", "merge_method": "squash"}
     path = f"/repos/{repo.full_name}/pulls/{pull['number']}/merge-async"
@@ -858,15 +866,6 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
     pull = _obj(repo.repo(f"pulls/{args.pull}"))
     if reason := merge_refusal(pull, repo=repo, head=head):
         raise Stopped("refused", reason)
-    approver = os.environ.get("AGENT_PR_APPROVER", "")
-
-    said = owner_says(partial(repo.call, "GET"), repo.full_name, args.pull, head, approver,
-                      os.environ.get("AGENT_PR_REVIEWERS", "").split()) if approver else None
-    if said == "no":
-        raise Stopped("refused", "owner_asked_for_changes")
-    labels = [_label_name(row) for row in _rows(pull.get("labels"))]
-    if (ASK_LABEL in labels or _operator_hold(repo, args.pull, approver)) and said != "yes":
-        raise Stopped("refused", "person_merges")
     complexity = complexity_at(pull, repo.repo)
     log.step("pull", complexity=complexity)
     combined = _obj(repo.repo(f"commits/{head}/status?per_page=100"))
@@ -880,19 +879,37 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
         lines, read = red_lines(repo, head=head, body=str(pull.get("body") or ""))
     except Exception as exc:  # noqa: BLE001 -- whatever stops the classifier, an unclassified change is held
         raise Stopped("refused", "red_line_unclassifiable", error=type(exc).__name__) from None
+    queue = active_merge_queue(repo.full_name, api=repo.get) is not None
+    # All of that takes its time. What people can take back meanwhile is read only now, right before the merge.
+    _people_agree(repo, pull, head, complexity, lines, read, log)
+    log.step("merge", url=pull.get("html_url"), **submit_merge(repo, pull, head, queue=queue))
+
+
+def _people_agree(repo: Repository, pull: Json, head: str, complexity: Complexity | None, lines: list[int], read: bool,
+                  log: Log) -> None:
+    """Stop unless the owner and the reviewers let this commit in, by what they say now."""
+    number, apps = cast(int, pull["number"]), os.environ.get("AGENT_PR_REVIEWERS", "").split()
+    approver = os.environ.get("AGENT_PR_APPROVER", "")
+    verdicts = _verdicts(repo, number, apps) if review_required(complexity, red_line=bool(lines)) else None
+    held = _operator_hold(repo, number, approver)
+    now = _obj(repo.repo(f"pulls/{number}"))
+    if any(now.get(field) != pull.get(field) for field in ("state", "draft", "body", "labels")):
+        raise Stopped("failed", "pull_request_changed")
+    said = owner_says(partial(repo.call, "GET"), repo.full_name, number, head, approver, apps) if approver else None
+    if said == "no":
+        raise Stopped("refused", "owner_asked_for_changes")
+    if (held or ASK_LABEL in [_label_name(row) for row in _rows(now.get("labels"))]) and said != "yes":
+        raise Stopped("refused", "person_merges")
     if lines and not (read and said == "yes"):
-        _ask_operator(repo, args.pull, log)
+        _ask_operator(repo, number, log)
         raise Stopped("refused", "red_line_needs_a_person", red_lines=lines)
     log.step("red-line", red_lines=lines, approver=approver if lines else None)
-    if review_required(complexity, red_line=bool(lines)):
-        apps = os.environ.get("AGENT_PR_REVIEWERS", "").split()
+    if verdicts is not None:
         # On a red line a person's PASS is not the independent review; their FAIL still holds the change.
-        said = [(who, text) for who, text in _verdicts(repo, args.pull, apps)
-                if not lines or who in apps or not text.startswith("PASS")]
-        if not reviewed_at(head, said, lambda who: who in apps or may_judge(repo.repo, who)):
+        if not reviewed_at(head, [(who, text) for who, text in verdicts if not lines or who in apps or not text.startswith("PASS")],
+                           lambda who: who in apps or may_judge(repo.repo, who)):
             raise Stopped("refused", "review_missing", complexity=complexity)
         log.step("review")
-    log.step("merge", url=pull.get("html_url"), **submit_merge(repo, pull, head))
 
 
 # ── command line ─────────────────────────────────────────────────────────────

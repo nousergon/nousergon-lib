@@ -121,10 +121,25 @@ def test_an_approval_that_a_program_sent_counts(github, other):
 
 
 @pytest.mark.parametrize("change", [
+    lambda g: g.review.update(state="CHANGES_REQUESTED"),
+    lambda g: g.log[0][0].update(action=owner_approval.DISMISS, actor="else"),
+])
+def test_a_yes_that_was_taken_back_leaves_the_check_green_or_runs_it_forever(github, change):
+    change(github)
+    github.run |= {"conclusion": "success", "run_started_at": "2028-01-01T00:28:59Z"}  # one second before
+    for _ in range(3):
+        owner_approval.confirm(NOW)
+    assert (github.writes, github.merges) == ([RERUN], [])
+    github.run |= {"conclusion": "failure", "run_started_at": "2028-01-01T00:28:59Z"}
+    owner_approval.confirm(NOW)
+    assert github.writes == [RERUN]
+
+
+@pytest.mark.parametrize("change", [
     lambda g: g.pull.update(state="closed"), lambda g: g.pull["head"].update(sha="c" * 40),
     lambda g: g.review.update(state="DISMISSED"), lambda g: g.review.update(state="COMMENTED"),
     lambda g: g.review.update(user={"login": "else"}), lambda g: g.log[0][0].update(actor="else"),
-    lambda g: g.log[0][0].update(action="pull_request_review.dismiss"), lambda g: g.log[0][0].update(repo="other/app"),
+    lambda g: g.log[0][0].update(action="pull_request_review.edit"), lambda g: g.log[0][0].update(repo="other/app"),
     lambda g: g.log[0][0].update(repo="acme/not-ours"), lambda g: g.log.insert(0, [_entry(121)]),
 ])
 def test_something_else_than_the_owners_standing_approval_of_this_commit_counts(github, change):

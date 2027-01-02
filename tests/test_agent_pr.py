@@ -88,7 +88,7 @@ class GitHub:
             return {"workflow_runs": self.held.pop(0) if len(self.held) > 1 else self.held[0]}, ""
         for suffix, answer in {
             "/pulls/7/reviews?per_page=100&page=1": self.reviews,
-            "/pulls/7": self.pull,
+            "/pulls/7": {**self.pull},
             "/labels?per_page=100": [{"name": name} for name in ("bug", "task", "ready:shipru", "ad-hoc")],
             "/issues/7": {"id": 70, "labels": [{"name": "keep"}, {"name": "task"}]},
             "/issues/8": {"id": 80, "sub_issues_summary": {"total": 0}},
@@ -341,6 +341,24 @@ def test_a_small_change_that_the_owner_sent_back_is_merged(case):
     case.github.comments = [_approval(case)]
     case.github.reviews = [{"user": _user("owner"), "state": "CHANGES_REQUESTED", "commit_id": case.head, "submitted_at": "T2"}]
     assert case.run("merge")["reason"] == "owner_asked_for_changes"
+    assert case.github.writes == []
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    (lambda g: g.reviews.append({"user": _user("owner"), "state": "CHANGES_REQUESTED", "commit_id": g.pull["head"]["sha"],
+                                 "submitted_at": "T2"}), "owner_asked_for_changes"),
+    (lambda g: g.pull.update(labels=[{"name": agent_pr.ASK_LABEL}]), "pull_request_changed"),
+    (lambda g: g.pull.update(draft=True), "pull_request_changed"),
+])
+def test_what_is_taken_back_while_the_merge_reads_the_change_is_missed(case, monkeypatch, change, reason):
+    read = agent_pr.red_lines
+
+    def slowly(*args, **kwargs):
+        change(case.github)
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(agent_pr, "red_lines", slowly)
+    assert case.run("merge")["reason"] == reason
     assert case.github.writes == []
 
 
