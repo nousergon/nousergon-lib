@@ -932,7 +932,8 @@ class Deployer:
         return release
 
     def build(self, release: Path) -> None:
-        """Stage configuration and units with the release's own tooling."""
+        """Stage configuration and units with the release's own tooling. The lock must install the version that the
+        configuration names, because that is the one that is published as live."""
         config = self.spec.checkout / self.spec.config_path
         folder = config.parent.resolve()
         for number, path in enumerate(sorted(folder.rglob("*"))):  # copied content the folder's tree id would not cover
@@ -941,7 +942,12 @@ class Deployer:
         staged = release.with_name(release.name + ".new")
         shutil.rmtree(staged, ignore_errors=True)
         _ = shutil.copytree(config.parent, staged / "config")
-        (staged / "venv").symlink_to(self.venv(self.spec.load_pin(config)))
+        pin = self.spec.load_pin(config)
+        (staged / "venv").symlink_to(self.venv(pin))
+        if pin.package:
+            read = "import importlib.metadata as m, sys; print(m.version(sys.argv[1]))"
+            if self.run([str(staged / "venv/bin/python"), "-I", "-c", read, pin.package]) != pin.version:
+                raise Refused("the lock installs another version of deploy.package than deploy.release.version")
         self.spec.render_units(staged, staged / "systemd", self.run)
         units = self.units(staged)
         (units or Units()).check(staged / "systemd", staged=units is None)
