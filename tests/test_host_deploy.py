@@ -246,13 +246,13 @@ def test_a_products_checks_run_from_the_unit_and_the_timers_that_the_section_sta
 
 
 @pytest.mark.parametrize(("section", "why"), [
-    ({"check_unit": {"name": "own"}}, "deploy.check_unit writes own@.service, which the product also brings"),
-    ({"timers": {"unit": "own@{name}.service", "at": {"own": "hourly"}}}, "deploy.timers writes own.timer, which the product also brings"),
-    ({"timers": {"unit": "own@{name}.service", "at": {"example-deploy": "hourly"}}}, "remove it from enable"),
+    ({"check_unit": {"name": "own"}}, "deploy.check_unit writes unit 0, which the product also brings"),
+    ({"timers": {"unit": "own@{name}.service", "at": {"cost": "daily", "own": "hourly"}}}, "deploy.timers writes unit 1, which the product also brings"),
+    ({"timers": {"unit": "own@{name}.service", "at": {"example-deploy": "hourly"}}}, "enable[0] is a timer that timers writes"),
     ({"timers": {"unit": "own@{name}.service", "at": {}}}, "timers.at"),
     ({"timers": {"unit": "own@.service", "at": {"cost": "hourly"}}}, "timers.unit"),
     ({"timers": {"unit": "own@{name}.service", "at": {"cost": "hourly\nUnit=other.service"}}}, "timers.at"),
-    ({"timers": {"unit": "own@{name}.service", "at": {"a/b": "hourly"}}}, "timers.at"),
+    ({"timers": {"unit": "own@{name}.service", "at": {"a/b": "hourly"}}}, "timers.at.0.[key]"),
     ({"check_unit": {}}, "check_unit.name"),
 ])
 def test_a_written_unit_that_has_two_homes_or_no_sense_is_refused(
@@ -321,6 +321,8 @@ GIT_ERROR = "fatal: unable to access 'https://user@private-git.invalid/private-t
         ({"enable": [TIMER, "private-text.timer"]}, "enable[1] is not shipped"),
         ({"private-text": 1}, "deploy: Value error, unknown key at position "),
         ({"health": {"private-text": 1}}, "deploy.health: Value error, unknown key at position 0"),
+        ({"timers": {"unit": "a@{name}.service", "at": {"private-text/": "daily"}}}, "deploy.timers.at.0.[key]: "),
+        ({"timers": {"unit": "a@{name}.service", "at": {"private-text": ""}}}, "deploy.timers.at.0: "),
         ({"release": {"version": "1", "lock_sha256": "private-text"}}, "deploy.release.lock_sha256: "),
         ({"git": GIT_ERROR}, "CommandFailed at host_release.py:"),
         ({"alarm": "private-text"}, "MetricName: not "),
@@ -1116,6 +1118,19 @@ def test_a_missing_or_bad_artifact_registry_fails_check_repository(
         assert "registry.yaml: the artifact registry is missing" in err
     elif case == "misspelled-key":
         assert "registry.yaml:" in err and "sla_minutes_after_crom" in err
+
+
+def test_a_unit_that_an_unchanged_product_has_written_for_it_cannot_be_brought_by_another(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waiting = yaml.safe_load((repository.root / "waiting/config.yaml").read_text())
+    waiting["deploy"]["timers"] = {"unit": "a@{name}.service", "at": {"cost": "hourly"}}
+    repository.put("waiting/config.yaml", waiting)
+    assert repository.check() == 0
+    _ = repository.git("commit", "--quiet", "-m", "base")
+    repository.put("example/units/cost.timer", "[Timer]\nOnCalendar=hourly\n")
+    assert repository.check("--since", "HEAD") == 1
+    assert "waiting: cost.timer is also a unit of example" in capsys.readouterr().err
 
 
 def test_two_products_that_bring_the_same_unit_are_refused(

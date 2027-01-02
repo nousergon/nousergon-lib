@@ -78,7 +78,7 @@ the installer's folder or a listed product's `config.yaml` changes, even when th
 that is not about one product is still checked whole. A run without it, on a schedule, covers the rest.
 With `log_agent`, products that render units or use `deploy_unit` are always built so every service can be checked.
 Two products that bring the same unit fail the check, because the host has one folder for all. Of a product that
-`--since` leaves out, only the names in its `units/` folder are known.
+`--since` leaves out, only the units in its `units/` folder and those that this module writes are known.
 """
 
 from __future__ import annotations
@@ -455,8 +455,9 @@ class Deploy(LockSource):
             raise ValueError("qualify_changes counts more commands than qualify has")
         if (self.preflight is None) != (self.preflight_timeout_seconds is None):
             raise ValueError("preflight and preflight_timeout_seconds are set together")
-        if self.timers and (twice := sorted({f"{name}.timer" for name in self.timers.at} & set(self.enable))):
-            raise ValueError(f"timers enables {', '.join(twice)}: remove it from enable")
+        for number, unit in enumerate(self.enable):
+            if self.timers and unit.removesuffix(".timer") in self.timers.at:
+                raise ValueError(f"enable[{number}] is a timer that timers writes and enables: remove it from enable")
         return self
 
     def written(self) -> dict[str, dict[str, str]]:
@@ -631,12 +632,26 @@ def _deploy_section(config: Path) -> object:
     return cast(dict[str, object], document)["deploy"]
 
 
+def _field_names(kind: type[BaseModel] = _Section) -> set[str]:
+    return set(kind.model_fields).union(*map(_field_names, kind.__subclasses__()))
+
+
+def _shown(section: object, place: Sequence[int | str]) -> list[str]:
+    """Where in `section` a problem is. A key that only the file defines is a value too, so its position says it."""
+    names, parts = _field_names(), list[str]()
+    for part in place:
+        held = cast(dict[object, object], section) if isinstance(section, dict) else {}
+        parts.append(str(part) if part in names or part not in held else str(list(held).index(part)))
+        section = held.get(part) if isinstance(part, str) else None
+    return parts
+
+
 def _validated(model: type[S], section: object, *place: str, other_release: bool = False) -> S:
     try:
         return model.model_validate(section, context=other_release)
     except ValidationError as refused:
         problems = refused.errors(include_url=False, include_input=False, include_context=False)
-        reasons = [f"{'.'.join(map(str, (*place, *problem['loc'])))}: {problem['msg']}" for problem in problems]
+        reasons = [f"{'.'.join((*place, *_shown(section, problem['loc'])))}: {problem['msg']}" for problem in problems]
         raise Refused("; ".join(reasons)) from None
 
 
@@ -798,10 +813,10 @@ def refuse_two_sources(folder: Path, block: Deploy) -> None:
 def write_units(block: Deploy, directory: Path) -> None:
     """Add the units that the section asks this module for to those the product brings."""
     for key, texts in block.written().items():
-        for name, text in texts.items():
+        for number, (name, text) in enumerate(texts.items()):
             file = directory / name
             if file.exists():
-                raise Refused(f"deploy.{key} writes {name}, which the product also brings")
+                raise Refused(f"deploy.{key} writes unit {number}, which the product also brings")
             _ = file.write_text(text, encoding="utf-8")
 
 
@@ -1263,8 +1278,7 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
             except Exception as failure:  # the other products are still checked
                 return failure
 
-        brings = {folder: [path.name for path in (tree / folder / "units").glob("*")] for folder in skipped}
-        logged = {folder: _unbuilt_units(tree / folder) for folder in skipped}
+        brings = {folder: _unbuilt_units(tree / folder) for folder in skipped}
         failed: set[Path] = set()
         with ThreadPoolExecutor() as pool:  # nearly all the time is each product's own pip and commands
             for folder, result in zip(folders, pool.map(product, folders)):
@@ -1272,13 +1286,10 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
                     failed.add(folder)
                     problems.append(f"{folder}: {reason(result)}")
                     continue
-                if result is None:
-                    units = []
-                    logged[folder] = _unbuilt_units(tree / folder)
-                else:
+                units: list[str] | None = None
+                if result is not None:
                     units, interpreters[folder] = result
-                    logged[folder] = units
-                brings[folder] = units
+                brings[folder] = _unbuilt_units(tree / folder) if units is None else units
                 print(json.dumps({"product": str(folder), "ok": True, "units": units or "waiting for a release"}))
         for listed, (installer, products) in selected.items():
             if installer in failed:
@@ -1303,8 +1314,8 @@ def check_repository(settings_file: Path, *, since: str | None = None) -> int:
             with suppress(OSError, UnicodeError, Refused):
                 deploys[folder] = load(tree / folder / "config.yaml", other_release=True)
         if settings.log_agent is not None and agent_config is not None:
-            complete = len(logged) == len(skipped) + len(folders)
-            problems += _log_coverage(settings.log_agent, agent_config, logged, complete=complete)
+            complete = len(brings) == len(skipped) + len(folders)
+            problems += _log_coverage(settings.log_agent, agent_config, brings, complete=complete)
         owners: dict[str, Path] = {}
         for folder, brought in sorted(brings.items()):
             for unit in brought:
