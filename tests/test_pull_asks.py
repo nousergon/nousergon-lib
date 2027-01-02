@@ -130,14 +130,14 @@ def test_an_approval_of_an_older_version_counts_as_a_review(github: Replies) -> 
 def test_the_owner_gets_a_button_that_github_refuses(github: Replies) -> None:
     github[RUNS] = [ran(1, "success"), ran(123, "failure", "principles")]
     github[PULL]["mergeable_state"] = "blocked"
-    github[PULL]["body"] = "Intro\r\n## Why\r\nThis helps.\r\n\r\nMore.\r\n## How\r\n" + MERGE + "\r\nMerge: Brian red line 3"
+    github[PULL]["body"] = "Intro\r\n## Why\r\nThis helps.\r\n\r\nMore.\r\n## How\r\n" + MERGE
     assert pull_asks.main(ARGS) == 0
     command = (f"gh pr comment 1 --repo acme/widgets --body 'approve {SHA}' && gh run rerun 123 --repo acme/widgets --failed"
                " && gh run watch 123 --repo acme/widgets --exit-status"
                f" && gh pr merge 1 --repo acme/widgets --match-head-commit {SHA}")
     assert published("rows")["rows"] == [
         {"kind": "merge", "item": "widgets#1", "url": f"{URL}/pull/1", "title": "Change", "say": SAY, "holds": None, "link": None,
-         "why": "This helps.\n\nMore.", "red_line": 3, "step": "command", "command": command, "since": SINCE,
+         "why": "This helps.\n\nMore.", "step": "command", "command": command, "since": SINCE,
          "starts": None, "done": None}]
     assert published("latest")["findings"] == []
 
@@ -148,7 +148,7 @@ def test_a_hidden_comment_or_a_long_text_fills_the_reason(github: Replies) -> No
     github[PULL]["body"] = "<!-- hidden\ncomment -->\n_Requested by A_\n\n" + "a" * 601 + "\n\nSecond.\n" + MERGE
     assert pull_asks.main(ARGS) == 0
     row, = published("rows")["rows"]
-    assert (row["step"], row["why"], row["red_line"]) == ("button", "a" * 600, None)
+    assert (row["step"], row["why"]) == ("button", "a" * 600)
     assert row["command"] == f"gh pr merge 1 --repo acme/widgets --match-head-commit {SHA}"
 
 
@@ -284,7 +284,7 @@ def test_an_ask_of_a_later_day_is_lost_or_looks_due(github: Replies) -> None:
     assert begins == datetime(tomorrow.year, tomorrow.month, tomorrow.day, tzinfo=ZoneInfo("America/Los_Angeles"))
     assert [row] == [
         {"kind": "ask", "item": "widgets#7", "url": f"{URL}/issues/7", "title": "Decide", "say": DECIDE, "holds": None, "link": None,
-         "why": "", "red_line": None, "step": "open", "command": None, "since": "2026-01-02T00:00:00+00:00", "starts": None, "done": None}]
+         "why": "", "step": "open", "command": None, "since": "2026-01-02T00:00:00+00:00", "starts": None, "done": None}]
     assert "1 asks, 1 later, 0 ready" in published("latest")["summary"]
 
 

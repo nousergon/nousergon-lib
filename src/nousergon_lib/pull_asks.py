@@ -368,11 +368,10 @@ def _grade(get: Get, repo: str, number: int, label: str, reviewer: str) -> str |
         return "missing review"
     body = _plain(pull.body)
     said = _said(body)
-    line = re.search(r"^[ \t]*Merge: Brian red line ([0-9]+)\b", body, re.MULTILINE)
     return {
         "kind": "merge", "item": _item(repo, number), "url": pull.html_url, "title": pull.title,
         **(said if said["say"] else _closed_said(get, body, repo)), "link": None,
-        "why": _why(body), "red_line": int(line[1]) if line else None, "step": "command" if failed else "button",
+        "why": _why(body), "step": "command" if failed else "button",
         "command": _command(repo, number, sha, failed), "since": _since(get, repo, number, label), "starts": None, "done": None,
     }
 
@@ -404,7 +403,7 @@ def _asks(get: Get, bucket: str, check_id: str) -> Iterator[dict[str, object]]:
             "kind": "ask", "item": _item(ask.repo, ask.number),
             "url": f"https://github.com/{ask.repo}/issues/{ask.number}", "title": ask.title,
             **_said(body), "link": _line(LINK, body),
-            "why": "", "red_line": None, "step": "command" if command else "open", "command": command,
+            "why": "", "step": "command" if command else "open", "command": command,
             "since": issue.created_at.isoformat() if issue else None,
             "starts": datetime.combine(due, day_time(), OWNER_TIME).isoformat() if due > today else None, "done": None,
         }
