@@ -15,6 +15,10 @@ A pull request has the first line in its own body or in an issue that it closes.
 and ``holds`` are the sentences as they were written: whoever shows them makes them safe for the place. Without the line ``say`` is null, the record
 names the item, and the check asks for attention once one has waited for ``UNSAID_HOURS``.
 
+A merge that he can't do yet has no row. The record names it with the reason and asks for attention after the same time. It also names
+each pull request whose text leaves the merge to him (``Merge: Brian`` or ``Merge: owner``) without the label, at once. Somebody then
+adds the label, or makes it a draft while it isn't his turn. A draft is only counted.
+
 ``starts`` is the moment from which an issue with a later ``Due:`` day can be done, and null for everything that waits now. ``done`` is when
 an item was merged or closed as completed. Such rows come from this check's own last list, so only what stood on it is shown as
 done: for ``DONE_HOURS``, the newest ``DONE_ROWS``. If GitHub doesn't show such an item, the run fails and the last list stays, so the
@@ -67,6 +71,11 @@ STEP = re.compile(r"^Your step:[ \t]*(\S.{0,299})$", re.MULTILINE)
 HOLDS = re.compile(r"^Holds up:[ \t]*(\S.{0,299})$", re.MULTILINE)
 COMMAND = re.compile(r"^Your command:[ \t]*`?([^\s`][^`\n]*?)`?[ \t]*$", re.MULTILINE)
 LINK = re.compile(r"^Your link:[ \t]*(https://\S+)[ \t]*$", re.MULTILINE)
+#: The line that leaves a merge to the owner, as the change-control policy writes it. A fenced example of it says nothing.
+OWNER_MERGES = re.compile(r"^[ \t]*Merge: (?:Brian|owner)\b", re.MULTILINE)
+FENCED = re.compile(r"^(```+|~~~+).*?(?:^\1|\Z)", re.MULTILINE | re.DOTALL)
+#: These results of a pull request are counted and not named: nobody waits for the first, and the second is parked on purpose.
+GONE, DRAFT = "no longer open or labelled", "draft"
 ADDRESS = re.compile(r"https://github\.com/(?P<repo>[^/\s]+/[^/\s]+)/(?:pull|issues)/(?P<number>[1-9][0-9]*)")
 REPOSITORY = re.compile(r"^[A-Za-z0-9-]+/(?!\.{1,2}\Z)[A-Za-z0-9._-]+\Z")
 
@@ -203,12 +212,11 @@ def _owner(text: str) -> str:
     return text
 
 
-def _pulls(get: Get, owner: str, label: str) -> Iterator[tuple[str, int]]:
-    if not label.strip() or re.search(r'["\r\n]', label):
-        raise ValueError("invalid search")
+def _pulls(get: Get, owner: str, terms: str) -> Iterator[tuple[str, int]]:
+    """The owner's open pull requests that a search finds."""
     account = _Account.model_validate(get(f"/users/{owner}")[0])
     qualifier = "org" if account.type == "Organization" else "user"
-    query = quote(f'{qualifier}:{owner} is:pr is:open label:"{label}"', safe="")
+    query = quote(f"{qualifier}:{owner} is:pr is:open {terms}", safe="")
     seen: set[tuple[str, int]] = set()
     for item in _found(get, query):
         hit = _Hit.model_validate(item)
@@ -221,6 +229,15 @@ def _pulls(get: Get, owner: str, label: str) -> Iterator[tuple[str, int]]:
             raise ValueError("unexpected search hit")
         seen.add((repo, hit.number))
         yield repo, hit.number
+
+
+def _unlabelled(get: Get, owner: str, label: str) -> Iterator[str]:
+    """The pull requests that leave the merge to the owner without the label. The search is loose and can be late, so each is read."""
+    for repo, number in _pulls(get, owner, f'draft:false -label:"{label}" ("Merge: Brian" OR "Merge: owner") in:body'):
+        pull = _Pull.model_validate(get(f"/repos/{repo}/pulls/{number}")[0])
+        if (pull.state == "open" and not pull.draft and label not in {one.name for one in pull.labels}
+                and OWNER_MERGES.search(FENCED.sub("", _plain(pull.body)))):
+            yield _item(repo, number)
 
 
 def _checks(get: Get, repo: str, pull: _Pull) -> tuple[bool, _Run | None]:
@@ -314,6 +331,10 @@ def _since(get: Get, repo: str, number: int, label: str) -> str:
     return latest.created_at.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
+def _item(repo: str, number: int) -> str:
+    return f"{repo.partition('/')[2]}#{number}"
+
+
 def _pull(get: Get, repo: str, number: int) -> _Pull:
     """GitHub works out whether it can merge after the first request and doesn't know until then."""
     path = f"/repos/{repo}/pulls/{number}"
@@ -332,9 +353,9 @@ def _grade(get: Get, repo: str, number: int, label: str, reviewer: str) -> str |
         raise ValueError("unexpected pull request URL")
     labels = {one.name for one in pull.labels}
     if pull.state != "open" or label not in labels:
-        return "no longer open or labelled"
+        return GONE
     if pull.draft:
-        return "draft"
+        return DRAFT
     if pull.mergeable is None or pull.mergeable_state == "unknown":
         raise ValueError("mergeability unknown")
     if not pull.mergeable:
@@ -349,7 +370,7 @@ def _grade(get: Get, repo: str, number: int, label: str, reviewer: str) -> str |
     said = _said(body)
     line = re.search(r"^[ \t]*Merge: Brian red line ([0-9]+)\b", body, re.MULTILINE)
     return {
-        "kind": "merge", "item": f"{repo.partition('/')[2]}#{number}", "url": pull.html_url, "title": pull.title,
+        "kind": "merge", "item": _item(repo, number), "url": pull.html_url, "title": pull.title,
         **(said if said["say"] else _closed_said(get, body, repo)), "link": None,
         "why": _why(body), "red_line": int(line[1]) if line else None, "step": "command" if failed else "button",
         "command": _command(repo, number, sha, failed), "since": _since(get, repo, number, label), "starts": None, "done": None,
@@ -380,7 +401,7 @@ def _asks(get: Get, bucket: str, check_id: str) -> Iterator[dict[str, object]]:
         body = _plain(issue.body if issue else None)
         command = _line(COMMAND, body)
         yield {
-            "kind": "ask", "item": f"{ask.repo.partition('/')[2]}#{ask.number}",
+            "kind": "ask", "item": _item(ask.repo, ask.number),
             "url": f"https://github.com/{ask.repo}/issues/{ask.number}", "title": ask.title,
             **_said(body), "link": _line(LINK, body),
             "why": "", "red_line": None, "step": "command" if command else "open", "command": command,
@@ -433,20 +454,33 @@ def measure(owner: str, label: str, reviewer: str, bucket: str, check_id: str, p
             now: datetime, with_asks: str | None = None) -> list[Measurement]:
     rows: list[dict[str, object]] = []
     counts: Counter[str] = Counter()
+    hidden: list[str] = []
+
+    def overdue(since: object) -> bool:
+        return since is None or datetime.fromisoformat(str(since)) < now - timedelta(hours=UNSAID_HOURS)
+
     try:
         token = os.environ["GITHUB_TOKEN"]
         if not token.strip() or not reviewer.strip():
             raise ValueError("missing token or reviewer")
+        if not label.strip() or re.search(r'["\r\n]', label):
+            raise ValueError("invalid search")
 
         def get(path: str) -> tuple[object, str]:
             return api_json("GET", path, token)
 
-        for repo, number in _pulls(get, owner, label):
+        late = False
+        for repo, number in _pulls(get, owner, f'label:"{label}"'):
             result = _grade(get, repo, number, label, reviewer)
-            if isinstance(result, str):
-                counts[result] += 1
-            else:
+            if not isinstance(result, str):
                 rows.append(result)
+                continue
+            counts[result] += 1
+            if result not in (GONE, DRAFT):
+                hidden.append(f"{_item(repo, number)} ({result})")
+                late = overdue(_since(get, repo, number, label)) or late
+        unlabelled = [f"{item} (no label)" for item in _unlabelled(get, owner, label)]
+        hidden += unlabelled
         rows.sort(key=lambda row: str(row["since"]))
         counts["ready"] = len(rows)
         if with_asks is not None:
@@ -461,11 +495,12 @@ def measure(owner: str, label: str, reviewer: str, bucket: str, check_id: str, p
     else:
         store_rows(check_id, [*rows, *done], bucket=bucket, now=now, publish=publish)
         unsaid = [row for row in rows if row["say"] is None]
-        late = any(row["since"] is None or datetime.fromisoformat(str(row["since"])) < now - timedelta(hours=UNSAID_HOURS)
-                   for row in unsaid)
+        late = late or bool(unlabelled) or any(overdue(row["since"]) for row in unsaid)
         state, detail = "attention" if late else "ok", ", ".join(f"{count} {reason}" for reason, count in sorted(counts.items()))
         if unsaid:
             detail += f"; {len(unsaid)} without a sentence for the owner: " + ", ".join(str(row["item"]) for row in unsaid)
+        if hidden:
+            detail += "; not shown: " + ", ".join(hidden)
     return [Measurement(key=owner, state=state, detail=detail, observed_at=now, max_age=MAX_AGE, final_at=now)]
 
 

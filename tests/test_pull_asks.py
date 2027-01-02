@@ -70,8 +70,11 @@ def github(monkeypatch: pytest.MonkeyPatch) -> Iterator[Replies]:
         rows = data[first:first + size]
         link = '<next>; rel="next"' if first + size < len(data) else ""
         if url.path == "/search/issues":
-            scope = replies.get("scope", "org")
-            assert query["q"] == [f'{scope}:acme is:pr is:open label:"ask:merge"']
+            scope = f"{replies.get('scope', 'org')}:acme is:pr is:open"
+            if query["q"] == [f'{scope} draft:false -label:"ask:merge" ("Merge: Brian" OR "Merge: owner") in:body']:
+                unlabelled = replies.get("unlabelled", [])
+                return {"items": unlabelled, "total_count": len(unlabelled), "incomplete_results": replies.get("half", False)}, ""
+            assert query["q"] == [f'{scope} label:"ask:merge"']
             return {"items": rows, "total_count": len(data), "incomplete_results": replies.get("partial", False)}, link
         if url.path == RUNS:
             assert query["head_sha"] == [SHA]
@@ -112,14 +115,14 @@ def test_an_ask_that_cannot_be_merged_gets_a_row_or_the_wrong_reason(
         github: Replies, changes: Replies, reason: str) -> None:
     github[PULL].update(changes)
     github[f"{PULL}/reviews"] = []
-    assert pull_asks.main(ARGS) == 0
+    assert pull_asks.main(ARGS) == (0 if reason == "draft" else 3)
     assert published("rows")["rows"] == []
     assert f"1 {reason}" in published("latest")["summary"]
 
 
 def test_an_approval_of_an_older_version_counts_as_a_review(github: Replies) -> None:
     github[f"{PULL}/reviews"][0]["commit_id"] = "b" * 40
-    assert pull_asks.main(ARGS) == 0
+    assert pull_asks.main(ARGS) == 3
     assert published("rows")["rows"] == []
     assert "1 missing review" in published("latest")["summary"]
 
@@ -190,7 +193,7 @@ def test_a_principles_failure_or_a_skipped_rerun_excuses_an_unfinished_or_failed
         github: Replies, runs: list[Replies]) -> None:
     github[PULL]["mergeable_state"] = "blocked"
     github[RUNS] = runs
-    assert pull_asks.main(ARGS) == 0
+    assert pull_asks.main(ARGS) == 3
     assert published("rows")["rows"] == []
     assert "1 checks" in published("latest")["summary"]
 
@@ -200,7 +203,7 @@ def test_a_pull_that_waits_for_the_owners_approval_is_lost_or_a_red_status_is_ca
         github: Replies, state: str, rows: int) -> None:
     github[PULL]["mergeable_state"] = state
     github[RUNS] = [ran(1, "failure"), ran(2, "success")]
-    assert pull_asks.main(ARGS) == 0
+    assert pull_asks.main(ARGS) == (0 if rows else 3)
     assert len(published("rows")["rows"]) == rows
 
 
@@ -525,3 +528,48 @@ def test_an_ask_that_the_token_cannot_open_stops_the_whole_list(github: Replies)
     assert pull_asks.main(WITH_ASKS) == 3
     assert [(row["item"], row["say"]) for row in published("rows")["rows"]] == [("widgets#1", SAY), ("widgets#7", None)]
     assert "1 without a sentence for the owner: widgets#7" in str(published("latest")["summary"])
+
+
+@pytest.mark.parametrize(("hours", "status"), [(5, "ok"), (7, "attention")])
+def test_a_merge_that_is_held_back_waits_unnamed_for_ever(github: Replies, hours: int, status: str) -> None:
+    add_pull(github, 2, mergeable=False, mergeable_state="dirty")
+    add_pull(github, 3, draft=True)
+    github[f"{REPO}/issues/2/events"][0]["created_at"] = (datetime.now(UTC) - timedelta(hours=hours)).isoformat()
+    _ = pull_asks.main(ARGS)
+    assert [row["item"] for row in published("rows")["rows"]] == ["widgets#1"]
+    record = published("latest")
+    assert record["status"] == status
+    assert "1 conflict, 1 draft, 1 ready; not shown: widgets#2 (conflict)" in record["summary"]
+
+
+OWNERS = "Merge: Brian red line 3 \u00b7 Operator: none"
+
+
+def add_unlabelled(replies: Replies, number: int, body: str, **changes: object) -> None:
+    add_pull(replies, number, **{"body": body, "labels": [], **changes})
+    replies.setdefault("unlabelled", []).append(replies["/search/issues"].pop())
+
+
+def test_a_merge_that_is_left_to_the_owner_without_the_label_is_missing_from_his_list_in_silence(github: Replies) -> None:
+    add_unlabelled(github, 2, f"Text\r\n{OWNERS}\r\n")
+    add_unlabelled(github, 3, "Merge: owner, red line 3 (who may merge)")
+    assert pull_asks.main(ARGS) == 3
+    assert [row["item"] for row in published("rows")["rows"]] == ["widgets#1"]
+    assert published("latest")["findings"][0]["detail"] == "1 ready; not shown: widgets#2 (no label), widgets#3 (no label)"
+
+
+@pytest.mark.parametrize(("body", "changes"), [
+    ("He wrote `Merge: Brian` there.", {}), (f"```\n{OWNERS}\n```\nMerge: auto", {}), (f"<!-- {OWNERS} -->", {}),
+    (OWNERS, {"draft": True}), (OWNERS, {"labels": [{"name": "ask:merge"}]}), (OWNERS, {"state": "closed"}),
+])
+def test_an_example_of_the_line_or_a_late_search_calls_for_a_label(github: Replies, body: str, changes: Replies) -> None:
+    add_unlabelled(github, 2, body, **changes)
+    assert pull_asks.main(ARGS) == 0
+
+
+def test_half_a_search_for_missing_labels_passes_as_none_missing(github: Replies) -> None:
+    assert pull_asks.main(ARGS) == 0
+    before = published("rows")
+    github["half"] = True
+    assert pull_asks.main(ARGS) == 1
+    assert published("rows") == before
