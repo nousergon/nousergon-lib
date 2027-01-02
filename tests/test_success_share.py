@@ -307,7 +307,7 @@ def test_nothing_short_of_every_run_reads_as_100_percent(days):
 # ── the whole check ──
 
 
-def github(monkeypatch: pytest.MonkeyPatch, runs: list[dict], text: str = "on: {}\n  schedule:\n    - cron: '0 6 * * *'\n") -> None:
+def github(monkeypatch: pytest.MonkeyPatch, runs: list[dict], text: str = "on:\n  schedule:\n    - cron: '0 6 * * *'\n") -> None:
     """GitHub's file and run list, filtered and paged as asked."""
     def api(_method, path, _token):
         if "/contents/" in path:

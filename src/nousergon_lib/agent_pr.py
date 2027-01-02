@@ -588,8 +588,7 @@ def _issue_changes(issue: Json, body: str | None, add: list[str], remove: list[s
     return changes, labels
 
 
-def _issue_repositories(args: argparse.Namespace) -> tuple[Repository, Repository, int | None]:
-    config = CredentialConfig.load(args.config)
+def _issue_repositories(args: argparse.Namespace, config: CredentialConfig) -> tuple[Repository, Repository, int | None]:
     related = getattr(args, "by_repo", args.repo)
     parent = None
     if hasattr(args, "parent"):
@@ -614,6 +613,28 @@ def _issue_repositories(args: argparse.Namespace) -> tuple[Repository, Repositor
         token = github_app.installation_token(ssm_prefix=config.ssm_prefix, region=config.region, owner=config.owner,
                                               permissions=permissions, repositories=[args.repo, related])
     return Repository(config.owner, args.repo, token), Repository(config.owner, related, token), parent
+
+
+def _parent_url(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(
+        rf"{re.escape(github_app.GITHUB_API)}/repos/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/issues/[1-9][0-9]*", value
+    ):
+        raise Stopped("failed", "github_answer_malformed")
+    return value
+
+
+def _read_parent(config: CredentialConfig, args: argparse.Namespace, path: str) -> str | None:
+    # The edit token cannot see a parent in another repository.
+    grant = config.modes[args.command]
+    token = github_app.installation_token(ssm_prefix=config.ssm_prefix, region=config.region, owner=config.owner,
+                                          permissions={"issues": "read"}, repositories=grant.repositories)
+    try:
+        parent = Repository(config.owner, args.repo, token).get(f"{path}/parent")
+    except Stopped as exc:
+        if exc.reason == "github_http_404":
+            return None
+        raise
+    return _parent_url(_obj(parent).get("url"))
 
 
 def _choose_unlink(repo: Repository, parent: int, issue: Json) -> tuple[int, str] | None:
@@ -704,7 +725,8 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
         raise Stopped("refused", "input")
     if reason is not None and (state != "closed" or reason not in ISSUE_CLOSE_REASONS):
         raise Stopped("refused", "input")
-    repo, related, parent = _issue_repositories(args)
+    config = CredentialConfig.load(args.config)
+    repo, related, parent = _issue_repositories(args, config)
     repo.check_public_text(getattr(args, "title", None), body)
     _check_labels(repo, labels + add + remove)
     path = f"/repos/{repo.full_name}/issues"
@@ -733,10 +755,8 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
             elif not changes:
                 raise Stopped("refused", "input")
         current = issue.get("parent_issue_url")
-        if current is not None and (not isinstance(current, str) or not re.fullmatch(
-            rf"{re.escape(github_app.GITHUB_API)}/repos/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/issues/[1-9][0-9]*", current
-        )):
-            raise Stopped("failed", "github_answer_malformed")
+        if current is not None:
+            current = _parent_url(current)
         if "ready:shipru" in labels:
             final_state = state or ("open" if creating else issue.get("state"))
             if final_state not in ISSUE_STATES:
@@ -748,6 +768,8 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
                 if final_body is not None and not isinstance(final_body, str):
                     raise Stopped("failed", "github_answer_malformed")
                 final_body = final_body or ""
+                if not creating and parent is None and current is None and "ad-hoc" not in labels:
+                    current = _read_parent(config, args, path)
                 local = check_start(repo.full_name, final_body, labels, has_parent=parent is not None or current is not None)
                 _check_files(repo, final_body, log, local=local)
                 _check_cases(final_body)

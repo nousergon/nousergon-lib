@@ -18,7 +18,6 @@ import os
 import shutil
 import subprocess  # noqa: S404 -- runs this repo's own script under the test interpreter
 import sys
-from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 
@@ -115,12 +114,53 @@ def test_invisible_repo_is_not_reported_as_a_missing_object(guard: ModuleType, m
     assert "does not exist" not in problem
 
 
+def test_tag_object_without_a_target_is_still_a_finding(guard: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A tag that answers without its commit must not pass, and must not stop the check."""
+    monkeypatch.setattr(
+        guard,
+        "_get",
+        lambda path, token: (200, {"tag": "v1"}) if "/git/tags/" in path else (404, None),
+    )
+    problem = guard.classify_ref("o/r", SHA_A)
+    assert problem is not None
+    assert "ANNOTATED TAG OBJECT for `v1`" in problem
+    assert problem.endswith("use ?")
+
+
+def test_unprocessable_commit_is_not_accepted(guard: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    """GitHub answers 422, not 404, for a SHA that no commit has."""
+    monkeypatch.setattr(
+        guard,
+        "_get",
+        lambda path, token: {
+            f"repos/o/r/commits/{SHA_A}": (422, None),
+            "repos/o/r": (200, {"full_name": "o/r"}),
+        }.get(path, (404, None)),
+    )
+    assert guard.classify_ref("o/r", SHA_A) == "does not exist in `o/r` as any reachable object"
+
+
 # ── ref-shape rules ──────────────────────────────────────────────────────────
 
 
 def test_mutable_ref_is_a_finding(guard: ModuleType) -> None:
     problem = guard.check_uses("nousergon/nousergon-lib/.github/workflows/x.yml@main", _ok)
     assert "mutable ref" in problem
+
+
+@pytest.mark.parametrize("ref", ["A" * 40, "a" * 39 + "g", f"{SHA_A}  ", f"{SHA_A} # v4"])
+def test_almost_a_sha_is_a_mutable_ref_and_never_resolved(guard: ModuleType, ref: str) -> None:
+    """Forty capitals, or a SHA with something behind it, is not the SHA itself."""
+    seen: list[tuple[str, str]] = []
+    problem = guard.check_uses(f"actions/checkout@{ref}", lambda r, s: seen.append((r, s)))
+    assert problem is not None
+    assert f"`{ref}`, a mutable ref" in problem
+    assert seen == []
+
+
+@pytest.mark.parametrize("value", ["checkout@v4", "@", "actions/@v1", "a/b/c@"])
+def test_unparseable_reference_is_a_finding(guard: ModuleType, value: str) -> None:
+    assert "not a parseable" in guard.check_uses(value, _ok)
 
 
 def test_missing_ref_is_a_finding(guard: ModuleType) -> None:
@@ -270,171 +310,6 @@ def test_hex_shaped_refs_never_reach_the_resolver(guard: ModuleType) -> None:
     seen: list[tuple[str, str]] = []
     guard.check_uses("actions/checkout@abc1234", lambda r, s: seen.append((r, s)))
     assert seen == []
-
-
-# ── the migration must never loosen a verdict ────────────────────────────────
-
-_LEGACY = Path(__file__).resolve().parent / "_legacy_check_action_pins.py"
-
-_GetResult = tuple[int, object]
-_Getter = Callable[[str, str | None], _GetResult]
-
-
-def _scenarios() -> dict[str, _Getter]:
-    """API worlds, keyed by what the target repo is hiding or showing."""
-
-    def commit(path: str, token: str | None) -> _GetResult:
-        return (200, {"sha": SHA_A}) if "/commits/" in path else (404, None)
-
-    def tag_object(path: str, token: str | None) -> _GetResult:
-        if "/git/tags/" in path:
-            return 200, {"tag": "v1", "object": {"sha": SHA_B, "type": "commit"}}
-        return 404, None
-
-    def tag_without_target(path: str, token: str | None) -> _GetResult:
-        return (200, {"tag": "v1"}) if "/git/tags/" in path else (404, None)
-
-    def blob(path: str, token: str | None) -> _GetResult:
-        return (200, {}) if "/git/blobs/" in path else (404, None)
-
-    def missing_in_visible_repo(path: str, token: str | None) -> _GetResult:
-        return (200, {}) if path.count("/") == 2 and path.startswith("repos/") else (404, None)
-
-    def invisible_repo(path: str, token: str | None) -> _GetResult:
-        return 404, None
-
-    def unprocessable(path: str, token: str | None) -> _GetResult:
-        return (422, None) if "/commits/" in path else (404, None)
-
-    return {
-        "commit": commit,
-        "tag_object": tag_object,
-        "tag_without_target": tag_without_target,
-        "blob": blob,
-        "missing_in_visible_repo": missing_in_visible_repo,
-        "invisible_repo": invisible_repo,
-        "unprocessable": unprocessable,
-    }
-
-
-_USES_FIXTURES = [
-    # skipped
-    "./.github/actions/thing",
-    ".\\.github\\actions\\thing",
-    "docker://alpine:3.20",
-    # no ref / unparseable
-    "actions/checkout",
-    "checkout@v4",
-    "justaword",
-    "@",
-    "actions/@v1",
-    "a/b/c@",
-    # mutable names
-    "actions/checkout@v4",
-    "actions/checkout@main",
-    "actions/checkout@refs/heads/main",
-    "nousergon/nousergon-lib/.github/workflows/x.yml@main",
-    # hex-shaped but not a 40-char lowercase SHA
-    "actions/checkout@3d3c42e",
-    "actions/checkout@a",
-    "actions/checkout@" + "a" * 39,
-    "actions/checkout@" + "a" * 41,
-    "actions/checkout@" + "a" * 64,
-    "actions/checkout@" + "A" * 40,
-    "actions/checkout@" + "A" * 7,
-    "actions/checkout@" + "g" * 40,
-    "actions/checkout@" + "a" * 39 + "g",
-    "actions/checkout@1234567",
-    "actions/checkout@2024",
-    # 40-char lowercase SHAs, plain and path forms
-    f"actions/checkout@{SHA_A}",
-    f"nousergon/nousergon-lib/.github/workflows/x.yml@{SHA_A}",
-    f"o/r/.github/actions/y@{SHA_A}",
-    f"o/r@{SHA_B}  ",
-    f"o/r@{SHA_A} # v4",
-]
-
-
-def _hex_shaped_non_sha(value: str) -> bool:
-    ref = value.rpartition("@")[2]
-    return ref.isalnum() and all(c in "0123456789abcdefABCDEF" for c in ref) and not (
-        len(ref) == 40 and ref == ref.lower()
-    )
-
-
-@pytest.mark.parametrize("scenario", sorted(_scenarios()))
-@pytest.mark.parametrize("value", _USES_FIXTURES)
-def test_new_verdict_is_never_looser_than_the_old_one(
-    guard: ModuleType, monkeypatch: pytest.MonkeyPatch, scenario: str, value: str
-) -> None:
-    """Run the frozen pre-migration guard and the migrated one over the same world.
-
-    The new verdict may be stricter (a finding where the old one passed). It may
-    never be a pass where the old one found something. Where the old wording is
-    still right the message is identical; the only intended rewording is the
-    short/long hexadecimal diagnosis, which was previously a generic mutable-ref
-    finding and is still a finding.
-    """
-    legacy = _load("legacy_action_pin_guard", _LEGACY)
-    get = _scenarios()[scenario]
-    monkeypatch.setattr(legacy, "_get", get)
-    monkeypatch.setattr(guard, "_get", get)
-
-    old = legacy.check_uses(value, lambda r, s: legacy.classify_ref(r, s, None))
-    new = guard.check_uses(value, lambda r, s: guard.classify_ref(r, s, None))
-
-    if old is not None:
-        assert new is not None, f"loosened: {value!r} in {scenario}: was {old!r}"
-    if not _hex_shaped_non_sha(value):
-        assert new == old, f"wording drifted for {value!r} in {scenario}"
-
-
-@pytest.mark.parametrize("scenario", sorted(_scenarios()))
-def test_directory_findings_match_the_old_guard_line_for_line(
-    guard: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scenario: str
-) -> None:
-    steps = "".join(f"      - uses: {v}\n" for v in _USES_FIXTURES if "\n" not in v and v.strip() == v)
-    _write(
-        tmp_path,
-        "ci.yml",
-        "name: CI\non:\n  pull_request:\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n" + steps,
-    )
-    legacy = _load("legacy_action_pin_guard", _LEGACY)
-    get = _scenarios()[scenario]
-    monkeypatch.setattr(legacy, "_get", get)
-    monkeypatch.setattr(guard, "_get", get)
-    wf = tmp_path / ".github" / "workflows"
-
-    old = legacy.check_dir(wf, lambda r, s: legacy.classify_ref(r, s, None))
-    new = guard.check_dir(wf, lambda r, s: guard.classify_ref(r, s, None))
-
-    assert [(p, ln, v) for p, ln, v, _ in new] == [(p, ln, v) for p, ln, v, _ in old]
-
-
-@pytest.mark.parametrize("scenario", sorted(_scenarios()))
-def test_exit_codes_match_the_old_guard(
-    guard: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    scenario: str,
-) -> None:
-    _write(
-        tmp_path,
-        "ci.yml",
-        "name: CI\non:\n  pull_request:\njobs:\n"
-        f"  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{SHA_A}\n",
-    )
-    legacy = _load("legacy_action_pin_guard", _LEGACY)
-    get = _scenarios()[scenario]
-    monkeypatch.setattr(legacy, "_get", get)
-    monkeypatch.setattr(guard, "_get", get)
-    monkeypatch.setenv("GH_TOKEN", "x")
-    monkeypatch.chdir(tmp_path)
-
-    assert guard.main([]) == legacy.main([])
-    out = capsys.readouterr().out
-    assert out.count("::error file=") % 2 == 0, "both guards must annotate identically"
 
 
 # ── the script resolves its own library when run as a file ───────────────────

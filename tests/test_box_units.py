@@ -7,7 +7,7 @@ import json
 import os
 import stat
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -36,6 +36,8 @@ ExecMainStartTimestamp=@1700000000
 ExecMainExitTimestamp=@0
 CPUUsageNSec=20000000000
 MemoryCurrent=4096
+MemoryMax=infinity
+MemoryHigh=1363148800
 TasksCurrent=3
 NRestarts=0
 ControlGroup=/example.slice/worker"""
@@ -105,21 +107,23 @@ def test_a_missing_value_is_null_and_never_zero(host: None, monkeypatch: pytest.
     assert measured.state == "ok"
     assert measured.detail == "2 units read"
     assert document.model_dump() == {
+        "schema_version": 2,
         "generated_utc": "2023-11-14T22:15:00+00:00",
-        "host": {"vcpus": 4, "load_1m": 0.5, "mem_available_bytes": 2097152},
+        "host": {"vcpus": 4, "load_1m": 0.5, "mem_total_bytes": 8388608, "mem_available_bytes": 2097152},
         "rows": [
             {"unit": "example-job.service", "kind": "service", "template": None,
              "active_state": "inactive", "sub_state": "dead", "result": "success", "enabled_state": "static",
              "started_by": ["example-job.timer"], "invocation_id": None, "since": None,
              "changed": "2023-11-14T22:13:25+00:00", "last_trigger": None, "cpu_seconds": 1.0,
-             "avg_cpu_share_pct": None, "last_run_seconds": 5.0, "memory_current_bytes": None,
-             "memory_peak_bytes": None, "tasks": None, "restarts": 0},
+             "avg_cpu_share_pct": None, "cpu_pct_interval": None, "last_run_seconds": 5.0, "memory_current_bytes": None,
+             "memory_peak_bytes": None, "memory_max_bytes": None, "memory_high_bytes": None, "tasks": None, "restarts": 0},
             {"unit": "example-worker@one.service", "kind": "service", "template": "example-worker@.service",
              "active_state": "active", "sub_state": "running", "result": "success", "enabled_state": "enabled",
              "started_by": ["example-worker.timer"], "invocation_id": "0123456789abcdef0123456789abcdef",
              "since": "2023-11-14T22:13:20+00:00", "changed": "2023-11-14T22:13:21+00:00", "last_trigger": None,
-             "cpu_seconds": 20.0, "avg_cpu_share_pct": 5.0, "last_run_seconds": None,
-             "memory_current_bytes": 4096, "memory_peak_bytes": 8192, "tasks": 3, "restarts": 0},
+             "cpu_seconds": 20.0, "avg_cpu_share_pct": 5.0, "cpu_pct_interval": None, "last_run_seconds": None,
+             "memory_current_bytes": 4096, "memory_peak_bytes": 8192, "memory_max_bytes": None,
+             "memory_high_bytes": 1363148800, "tasks": 3, "restarts": 0},
         ],
     }
     assert calls == [
@@ -234,8 +238,85 @@ def test_unavailable_host_values_are_null(host: None, monkeypatch: pytest.Monkey
     monkeypatch.setattr(box_units.os, "getloadavg", unavailable)
     recorded(monkeypatch, "example-worker@one.service", "", RUNNING)
     document, _, _ = box_units.read_units(CONFIG, NOW)
-    assert document.host.model_dump() == {"vcpus": None, "load_1m": None, "mem_available_bytes": None}
+    assert document.host.model_dump() == {"vcpus": None, "load_1m": None, "mem_total_bytes": None,
+                                          "mem_available_bytes": None}
     assert document.rows[0].avg_cpu_share_pct is None
+
+
+LATER = NOW + timedelta(seconds=900)
+ONE = "example-worker@one.service"
+
+
+def _shares(monkeypatch: pytest.MonkeyPatch, stored: list[dict[str, str | bytes]], state: Path,
+            scans: Sequence[tuple[datetime, str]]) -> list[float | None]:
+    """``cpu_pct_interval`` in each published document, one scan after another."""
+    shares: list[float | None] = []
+    for at, shown in scans:
+        recorded(monkeypatch, ONE, "", shown)
+        box_units.measure(CONFIG, at, publish=True, state=state)
+        published = [json.loads(put["Body"]) for put in stored if str(put["Key"]).endswith("units.json")]
+        shares.append(published[-1]["rows"][0]["cpu_pct_interval"])
+    return shares
+
+
+def _used(seconds: int, invocation: str = "0123456789abcdef0123456789abcdef") -> str:
+    return (RUNNING.replace("CPUUsageNSec=20000000000", f"CPUUsageNSec={seconds * 10**9}")
+            .replace("InvocationID=0123456789abcdef0123456789abcdef", f"InvocationID={invocation}"))
+
+
+def test_the_cpu_share_since_the_last_scan_is_of_the_whole_host(
+    host: None, monkeypatch: pytest.MonkeyPatch, stored: list[dict[str, str | bytes]], tmp_path: Path
+) -> None:
+    monkeypatch.setattr(box_units.os, "cpu_count", lambda: 2)
+    assert _shares(monkeypatch, stored, tmp_path, [
+        (NOW, _used(20)), (LATER, _used(50)), (LATER + timedelta(seconds=900), _used(50))]) == [None, 1.67, 0.0]
+
+
+@pytest.mark.parametrize("again", [
+    (LATER, _used(5)), (LATER, _used(50, "fedcba9876543210fedcba9876543210")), (LATER, _used(50, "")),
+    (LATER, RUNNING.replace("CPUUsageNSec=20000000000", "CPUUsageNSec=[not set]")), (NOW, _used(50)),
+], ids=["counter-went-down", "another-start", "start-not-known", "counter-missing", "clock-stood-still"])
+def test_a_unit_that_started_again_gets_no_invented_cpu_share(
+    host: None, monkeypatch: pytest.MonkeyPatch, stored: list[dict[str, str | bytes]], tmp_path: Path,
+    again: tuple[datetime, str]
+) -> None:
+    assert _shares(monkeypatch, stored, tmp_path, [(NOW, _used(20)), again]) == [None, None]
+
+
+@pytest.mark.parametrize("broken", [
+    ("}", ""), (NOW.isoformat(), "yesterday"), (NOW.isoformat(), NOW.replace(tzinfo=None).isoformat()),
+], ids=["cut-off", "no-time", "time-without-a-zone"])
+def test_a_lost_or_broken_last_scan_costs_one_cpu_share_only(
+    host: None, monkeypatch: pytest.MonkeyPatch, stored: list[dict[str, str | bytes]], tmp_path: Path,
+    broken: tuple[str, str]
+) -> None:
+    assert _shares(monkeypatch, stored, tmp_path, [(NOW, _used(20))]) == [None]
+    last = tmp_path / "previous.json"
+    assert broken[0] in last.read_text(encoding="utf-8")
+    last.write_text(last.read_text(encoding="utf-8").replace(*broken), encoding="utf-8")
+    assert _shares(monkeypatch, stored, tmp_path, [
+        (LATER, _used(50)), (LATER + timedelta(seconds=900), _used(86))]) == [None, 1.0]
+
+
+def test_only_a_complete_published_scan_replaces_the_last_one(
+    host: None, monkeypatch: pytest.MonkeyPatch, stored: list[dict[str, str | bytes]], tmp_path: Path
+) -> None:
+    _shares(monkeypatch, stored, tmp_path, [(NOW, _used(20))])
+    kept = (tmp_path / "previous.json").read_bytes()
+    recorded(monkeypatch, ONE, "", _used(50))
+    box_units.measure(CONFIG, LATER, publish=False, state=tmp_path)
+    recorded(monkeypatch, f"{ONE}\nexample-job.service", "", _used(50))
+    assert box_units.measure(CONFIG, LATER, publish=True, state=tmp_path)[0].state == "unknown"
+    assert (tmp_path / "previous.json").read_bytes() == kept
+
+
+def test_a_state_folder_that_cannot_be_written_does_not_stop_the_record(
+    host: None, monkeypatch: pytest.MonkeyPatch, stored: list[dict[str, str | bytes]], tmp_path: Path,
+    capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _shares(monkeypatch, stored, tmp_path / "gone", [(NOW, _used(20)), (LATER, _used(50))]) == [None, None]
+    steps = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [step["state"] for step in steps if step["step"] == "kept"] == ["failed", "failed"]
 
 
 def test_command_failure_is_unknown_without_command_output(
@@ -324,7 +405,9 @@ def test_cli_prints_record_and_publish_uses_rehearsal_namespace(
     assert '"status": "ok"' in output
     assert '"rows":[{' in output
     assert stored == []
+    monkeypatch.setenv("STATE_DIRECTORY", str(tmp_path))
     assert box_units.main(["--config", str(config), "--publish"]) == 0
+    assert (tmp_path / "previous.json").exists()
     assert len(stored) == 2
     assert stored[1]["Key"] == box_units.rehearsal.namespaced_key(
         "ops/checks/example-units/failed.json", "example-rehearsal")
@@ -337,6 +420,12 @@ def test_cli_prints_record_and_publish_uses_rehearsal_namespace(
     output = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [line["step"] for line in output] == ["read", "published", "check"]
     assert all(line["run_id"] == "example-run" for line in output[:2])
+    kept = (tmp_path / "previous.json").read_bytes()
+    with box_units._claimed(tmp_path) as alone:  # an overlapping run publishes, and leaves the kept scan alone
+        assert alone == tmp_path
+        assert box_units.main(["--config", str(config), "--publish"]) == 0
+    assert (tmp_path / "previous.json").read_bytes() == kept
+    assert json.loads(stored[2]["Body"])["rows"][0]["cpu_pct_interval"] is None
 
 
 SECRET = "hunter2-example-value"

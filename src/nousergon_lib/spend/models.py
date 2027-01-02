@@ -101,22 +101,6 @@ class DeepSeekBalanceSource(_MeasuredBalance):
     secret: ParameterName
 
 
-JsonField = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
-
-
-class PublishedBalanceSource(_MeasuredBalance):
-    """A prepaid credit whose balance another job publishes as a JSON object in S3, such as the server's own
-    ledger of a provider credit no key we hold can read. A reading is the document's dollars at its own time,
-    so a publisher that stops leaves the last reading to age into unknown after ``max_unread_hours``."""
-
-    meter: Literal["published_balance"]
-    document: Annotated[str, Field(pattern=r"^s3://[^/]+/.+\.json$")]
-    #: Top-level field with the dollars left: a number.
-    usd_field: JsonField = "available_usd"
-    #: Top-level field with when the publisher read it: an ISO 8601 time with its offset.
-    at_field: JsonField = "generated_at"
-
-
 class RecordedBalanceSource(_Balance):
     """A prepaid credit no API key we hold can read, recorded by a person: the balance on the provider's page,
     when it was read, and the burn they expect. What is left now is estimated from those. A record older
@@ -132,7 +116,7 @@ class RecordedBalanceSource(_Balance):
     expires_on: Annotated[date | None, Field(strict=False)] = None
 
 
-MeasuredBalanceSource = DeepInfraBalanceSource | DeepSeekBalanceSource | PublishedBalanceSource
+MeasuredBalanceSource = DeepInfraBalanceSource | DeepSeekBalanceSource
 BalanceSource = Annotated[MeasuredBalanceSource | RecordedBalanceSource, Field(discriminator="meter")]
 
 
@@ -162,16 +146,6 @@ class CodexPlanSource(_Model):
     codex_home: Annotated[str, Field(pattern=r"^/")]
     window_minutes: Annotated[int, Field(gt=0)]
     timeout_seconds: Annotated[float, Field(gt=0, le=60)]
-
-
-class ClaudePlanSource(_Model):
-    """Read a Claude plan usage window from a measured snapshot file, without a model call or login."""
-
-    meter: Literal["claude_plan"]
-    #: S3 URI (``s3://bucket/key.json``) or absolute local file path to the measured snapshot JSON.
-    measured: Annotated[str, Field(pattern=r"^(?:s3://[^/]+/.+|/.+)$")]
-    window_minutes: Annotated[int, Field(gt=0)]
-    max_age_minutes: Annotated[int, Field(gt=0)]
 
 
 class ClaudeOAuthSource(_Model):
@@ -205,7 +179,7 @@ class PlanConfig(_Model, CheckSettings):
 
     checks_bucket: Annotated[str, Field(min_length=1)]
     record: Annotated[str, Field(pattern=r"^s3://[^/]+/.+\.json$")]
-    source: Annotated[CodexPlanSource | ClaudePlanSource | ClaudeOAuthSource, Field(discriminator="meter")]
+    source: Annotated[CodexPlanSource | ClaudeOAuthSource, Field(discriminator="meter")]
 
 
 class SpendReading(_Model):

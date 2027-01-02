@@ -46,6 +46,10 @@ A selection is a ``collect_list`` entry whose ``include`` filters match on the u
 ``"(_SYSTEMD_)?UNIT":"(example-|other)``. An entry with ``units`` is none: journalctl settles those patterns when the agent
 starts, and a unit whose first line comes later is left out. Nor is one with ``matches``, which sends chosen lines only.
 
+``cpu_pct_interval`` is the share of the whole host that a unit used since the previous scan. For it each published
+scan is kept in ``$STATE_DIRECTORY``, which systemd sets for a unit with ``StateDirectory=``. It is null without that
+folder, on the first scan, while another run has the folder, and when the unit started again in between, because its counter then began at 0.
+
 With --publish, failed.json lists up to 40 failed services and the last 30 lines of each failed
 invocation. A line that may hold a credential is withheld. An unreadable journal gives null lines
 without changing the measurements. Step logs give only counts and states.
@@ -55,6 +59,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import fcntl
 import importlib
 import json
 import math
@@ -65,7 +70,8 @@ import shlex
 import stat
 import sys
 import tomllib
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Literal, Protocol, cast
@@ -75,6 +81,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapte
 from nousergon_lib import rehearsal
 from nousergon_lib.check_settings import CheckSettings
 from nousergon_lib.config_args import read_config
+from nousergon_lib.costs.ledger.store import atomic_write
 from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
 from nousergon_lib.host_release import CommandFailed, run_command, template
 from nousergon_lib.run_check import Measurement, run_check
@@ -83,7 +90,7 @@ from nousergon_lib.run_check import Measurement, run_check
 PROPERTIES = (
     "Id", "LoadState", "ActiveState", "SubState", "Result", "UnitFileState", "InvocationID", "TriggeredBy",
     "ActiveEnterTimestamp", "StateChangeTimestamp", "ExecMainStartTimestamp", "ExecMainExitTimestamp",
-    "CPUUsageNSec", "MemoryCurrent", "TasksCurrent", "NRestarts", "ControlGroup",
+    "CPUUsageNSec", "MemoryCurrent", "MemoryMax", "MemoryHigh", "TasksCurrent", "NRestarts", "ControlGroup",
     "Environment", "EnvironmentFiles", "User",
 )
 #: The one property systemd writes once per value: ``EnvironmentFiles=<path> (ignore_errors=yes|no)``.
@@ -108,6 +115,8 @@ MEMINFO = Path("/proc/meminfo")
 Kind = Literal["service", "timer", "slice"]
 Nonempty = Annotated[str, StringConstraints(min_length=1, pattern=r"\S")]
 USEC = 1_000_000
+#: The previous scan's document in the job's state folder.
+PREVIOUS = "previous.json"
 JOURNAL_LINES = 30
 
 
@@ -154,9 +163,13 @@ class Row(BaseModel):
     last_trigger: str | None
     cpu_seconds: float | None
     avg_cpu_share_pct: float | None
+    cpu_pct_interval: float | None
     last_run_seconds: float | None
     memory_current_bytes: int | None
     memory_peak_bytes: int | None
+    #: The unit's own limits; null when it has none.
+    memory_max_bytes: int | None
+    memory_high_bytes: int | None
     tasks: int | None
     restarts: int | None
 
@@ -168,6 +181,7 @@ class Host(BaseModel):
 
     vcpus: int | None
     load_1m: float | None
+    mem_total_bytes: int | None
     mem_available_bytes: int | None
 
 
@@ -176,6 +190,8 @@ class Document(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
+    #: 2 since the units' limits; the documents before it have no version.
+    schema_version: Literal[2] = 2
     generated_utc: str
     host: Host
     rows: list[Row]
@@ -233,14 +249,13 @@ def _peak(group: str | None) -> int | None:
 
 
 def _host() -> Host:
-    available = None
+    memory: dict[str, int | None] = {}
     try:
         for line in MEMINFO.read_text(encoding="utf-8").splitlines():
             fields = line.split()
-            if len(fields) == 3 and fields[0] == "MemAvailable:" and fields[2] == "kB":
+            if len(fields) == 3 and fields[0] in ("MemTotal:", "MemAvailable:") and fields[2] == "kB":
                 kilobytes = _number(fields[1])
-                available = kilobytes * 1024 if kilobytes is not None else None
-                break
+                memory[fields[0]] = kilobytes * 1024 if kilobytes is not None else None
     except (OSError, UnicodeError):
         pass
     try:
@@ -248,7 +263,29 @@ def _host() -> Host:
     except OSError:
         load = None
     return Host(vcpus=os.cpu_count(), load_1m=load if load is not None and math.isfinite(load) else None,
-                mem_available_bytes=available)
+                mem_total_bytes=memory.get("MemTotal:"), mem_available_bytes=memory.get("MemAvailable:"))
+
+
+def _previous(state: Path | None) -> tuple[datetime, Document] | None:
+    """The scan before this one and its time, or None when there is none that can be read."""
+    if state is None:
+        return None
+    try:
+        document = Document.model_validate_json((state / PREVIOUS).read_bytes())
+        at = datetime.fromisoformat(document.generated_utc)
+    except (OSError, ValueError):
+        return None
+    return (at, document) if at.tzinfo is not None else None
+
+
+def _with_interval(row: Row, before: Row | None, seconds: float, cpus: int | None) -> Row:
+    """The row with its CPU share of the ``seconds`` since ``before``, when both are of one start of the unit."""
+    if (before is None or row.cpu_seconds is None or before.cpu_seconds is None or not cpus or seconds <= 0
+            or row.invocation_id is None or row.invocation_id != before.invocation_id
+            or row.cpu_seconds < before.cpu_seconds):
+        return row
+    share = (row.cpu_seconds - before.cpu_seconds) / seconds / cpus * 100
+    return row.model_copy(update={"cpu_pct_interval": round(share, 2)})
 
 
 def _row(name: str, values: Mapping[str, str], now: datetime, cpus: int | None, last_trigger: datetime | None) -> Row:
@@ -274,10 +311,11 @@ def _row(name: str, values: Mapping[str, str], now: datetime, cpus: int | None, 
         invocation_id=_value(values.get("InvocationID")), since=_iso(since),
         changed=_iso(_timestamp(values.get("StateChangeTimestamp"))),
         last_trigger=_iso(last_trigger),
-        cpu_seconds=cpu, avg_cpu_share_pct=share,
+        cpu_seconds=cpu, avg_cpu_share_pct=share, cpu_pct_interval=None,
         last_run_seconds=ran.total_seconds() if ran is not None else None,
         memory_current_bytes=_number(values.get("MemoryCurrent")),
-        memory_peak_bytes=_peak(_value(values.get("ControlGroup"))), tasks=_number(values.get("TasksCurrent")),
+        memory_peak_bytes=_peak(_value(values.get("ControlGroup"))),
+        memory_max_bytes=_number(values.get("MemoryMax")), memory_high_bytes=_number(values.get("MemoryHigh")), tasks=_number(values.get("TasksCurrent")),
         restarts=_number(values.get("NRestarts")),
     )
 
@@ -542,9 +580,43 @@ def _log(step: str, **fields: object) -> None:
                       "run_id": os.environ.get("INVOCATION_ID"), **fields}), flush=True)
 
 
-def measure(config: Config, now: datetime, publish: bool) -> list[Measurement]:
-    """Read once, log it, and publish the document with ``publish``; else print it."""
+@contextmanager
+def _claimed(state: Path | None) -> Generator[Path | None]:
+    """The state folder for this run alone, from its own time to its write, so an older scan never replaces a newer one.
+    None when there is no folder or another run has it: this run then gives no interval and keeps nothing. The kernel
+    frees the lock with the process, and a lock on the folder leaves no file behind."""
+    handle = None
+    try:
+        if state is not None:
+            handle = os.open(state, os.O_RDONLY)
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        _log("kept", state="failed", error=failure_location(exc))
+        state = None
+    try:
+        yield state
+    finally:
+        if handle is not None:
+            os.close(handle)
+
+
+def _keep(state: Path, document: Document) -> None:
+    """Keep this scan for the next one's interval. A failure costs the next interval, never this run."""
+    try:
+        atomic_write(state / PREVIOUS, document.model_dump_json())
+    except OSError as exc:
+        _log("kept", state="failed", error=failure_location(exc))
+
+
+def measure(config: Config, now: datetime, publish: bool, state: Path | None = None) -> list[Measurement]:
+    """Read once, log it, and publish the document with ``publish``; else print it. ``state`` keeps the scan."""
     document, measured, secrets = read_units(config, now)
+    before = _previous(state)
+    if before is not None:
+        at, last = before
+        seconds = (now - at).total_seconds()
+        earlier = {row.unit: row for row in last.rows}
+        document.rows = [_with_interval(row, earlier.get(row.unit), seconds, document.host.vcpus) for row in document.rows]
     _log("read", state=measured.state, units=len(document.rows), unit_secrets=secrets.state)
     if publish:
         client = cast("_S3", importlib.import_module("boto3").client("s3"))
@@ -555,6 +627,8 @@ def measure(config: Config, now: datetime, publish: bool) -> list[Measurement]:
             _ = client.put_object(Bucket=config.bucket, Key=key, Body=body.encode(), ContentType="application/json")
 
         put("units.json", document.model_dump_json())
+        if state is not None and measured.state == "ok":  # a partial scan would lose the other units' last values
+            _keep(state, document)
         if measured.state == "ok":
             failed = _failed(document.rows)
             put("failed.json", json.dumps(failed))
@@ -575,13 +649,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if loaded is None:
         return 1
     config, publish = loaded
-    now = datetime.now(timezone.utc)  # before run_check starts, which refuses an ok that became final later
-    return run_check(
-        config.check_id, lambda: measure(config, now, publish), label="Host units",
-        expected=("systemd-read", "unit-secrets", *(("unit-logs",) if config.log_agent_config else ())),
-        bucket=config.bucket, cadence_minutes=config.cadence_minutes, grace_minutes=config.grace_minutes,
-        publish=publish,
-    )
+    folder = os.environ.get("STATE_DIRECTORY")
+    state = Path(folder) if folder else None
+    with _claimed(state) if publish else nullcontext(state) as state:  # only a published scan is kept
+        now = datetime.now(timezone.utc)  # before run_check starts, which refuses an ok that became final later
+        return run_check(
+            config.check_id, lambda: measure(config, now, publish, state), label="Host units",
+            expected=("systemd-read", "unit-secrets", *(("unit-logs",) if config.log_agent_config else ())),
+            bucket=config.bucket, cadence_minutes=config.cadence_minutes, grace_minutes=config.grace_minutes,
+            publish=publish,
+        )
 
 
 if __name__ == "__main__":

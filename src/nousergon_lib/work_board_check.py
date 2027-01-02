@@ -2,7 +2,7 @@
 
 Schedule with --cadence-minutes 1440. GITHUB_TOKEN needs issue read access.
 Use --owner for repo#number cards without a GitHub issue URL.
-Work shows no card for Gen's lead runs, so that record only has to be there and fresh.
+For each Gen track, check the item from the most recently taken lead run.
 """
 
 from __future__ import annotations
@@ -105,6 +105,8 @@ def _issue(row: _Row, owner: str | None) -> str:
 
 
 def _cards(source: str, rows: list[_Row], owner: str | None) -> Iterator[_Card]:
+    latest: dict[str, tuple[datetime, _Row]] = {}
+    conflicts: set[str] = set()
     for row in rows:
         table = _text(row.get("table", row.get("kind")))
         if source == "ledger" and table == "item":
@@ -126,6 +128,22 @@ def _cards(source: str, rows: list[_Row], owner: str | None) -> Iterator[_Card]:
             pull = row.get("pull")
             bad = pull is not None and (not isinstance(pull, str) or not _PULL.fullmatch(pull))
             yield _Card(source, _issue(row, owner), stage, bad)
+        elif source == "gen" and table == "lead_run":
+            track = _text(row["track"])
+            try:
+                stamp = _time(row["taken"])
+            except KeyError as exc:
+                raise ValueError("missing lead run time") from exc
+            if track in latest and stamp == latest[track][0] and row["item"] != latest[track][1]["item"]:
+                conflicts.add(track)
+            if track not in latest or stamp > latest[track][0]:
+                conflicts.discard(track)
+                latest[track] = stamp, row
+    if conflicts:
+        raise ValueError("conflicting latest lead runs")
+    for _, row in latest.values():
+        if row["item"] is not None:
+            yield _Card(source, _issue(row, owner), "lead_run")
 
 
 def _github(issue: str, token: str) -> tuple[str, datetime | None]:

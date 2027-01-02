@@ -746,8 +746,15 @@ def issue(tmp_path, monkeypatch, capsys):
     github.posted = {"number": 7, "id": 70}
 
     def api(method, path, token, body=None):
+        if path == f"{ISSUES}/7/parent":
+            assert method == "GET" and token == "read-token"
+            run.parent_reads += 1
+            if isinstance(run.lookup, int):
+                raise urllib.error.HTTPError(path, run.lookup, "private", {}, io.BytesIO())
+            return run.lookup, ""
+        assert token == "secret-token"
         if path.startswith(CONTENTS):
-            assert method == "GET" and token == "secret-token"
+            assert method == "GET"
             name = path.removeprefix(CONTENTS)
             run.reads.append(name)
             answer = run.contents[name]
@@ -779,6 +786,10 @@ def issue(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(agent_pr, "api_json", api)
 
     def mint(**kwargs):
+        if kwargs["permissions"] == {"issues": "read"}:
+            assert kwargs["repositories"] == ["app", "plans", "spare"]
+            run.read_tokens += 1
+            return "read-token"
         assert kwargs["repositories"] == expected
         assert kwargs["permissions"] == {"issues": "write"}
         return "secret-token"
@@ -802,6 +813,8 @@ def issue(tmp_path, monkeypatch, capsys):
 
     run.github = github
     run.failed_link = f"{ISSUES}/8/sub_issues"
+    run.lookup = 404
+    run.read_tokens = run.parent_reads = 0
     run.parent = {"id": 800, "sub_issues_summary": {"total": 99}}
     run.children = None
     run.current = {"state": "open", "body": BODY, "parent_issue_url": f"https://api.github.com{ISSUES}/8"}
@@ -1253,6 +1266,34 @@ def test_existing_parent_starts_public_work_without_rescanning_stored_text(issue
     issue.current["body"] = VALID
     result, writes = issue("issue-edit", "--number=7", "--label-add=ready:shipru")
     assert result["outcome"] == "ok" and len(writes) == 1
+    assert issue.read_tokens == issue.parent_reads == 0
+
+
+def test_ad_hoc_start_needs_no_parent_lookup(issue):
+    issue.current.update(parent_issue_url=None, body=VALID)
+    result, writes = issue("issue-edit", "--number=7", "--label-add=ready:shipru", "--label-add=ad-hoc")
+    assert result["outcome"] == "ok" and len(writes) == 1
+    assert issue.read_tokens == issue.parent_reads == 0
+
+
+def test_cross_repository_track_is_read_with_the_grant_before_one_edit(issue):
+    issue.current.update(parent_issue_url=None, body=VALID)
+    issue.lookup = {"url": "https://api.github.com/repos/acme/plans/issues/8"}
+    result, writes = issue("issue-edit", "--number=7", "--label-add=ready:shipru")
+    assert result["outcome"] == "ok"
+    assert issue.read_tokens == issue.parent_reads == 1
+    assert writes == [("PATCH", f"{ISSUES}/7", {"labels": ["keep", "task", "ready:shipru"]})]
+
+
+@pytest.mark.parametrize(("answer", "reason"), [
+    ({}, "github_answer_malformed"), ({"url": "bad"}, "github_answer_malformed"), (403, "github_http_403"),
+])
+def test_failed_parent_lookup_is_not_a_missing_track(issue, answer, reason):
+    issue.current.update(parent_issue_url=None, body=VALID)
+    issue.lookup = answer
+    result, writes = issue("issue-edit", "--number=7", "--label-add=ready:shipru")
+    assert (result["outcome"], result["reason"]) == ("failed", reason)
+    assert not writes
 
 
 @pytest.mark.parametrize(("parent", "reason"), [
@@ -1263,6 +1304,9 @@ def test_removing_ad_hoc_cannot_start_untracked_work(issue, parent, reason):
     issue.current.update(labels=[{"name": "ad-hoc"}], parent_issue_url=parent, body=VALID)
     result, writes = issue("issue-edit", "--number=7", "--label-remove=ad-hoc", "--label-add=ready:shipru")
     assert result["reason"] == reason and not writes
+    if parent is None:
+        assert result["outcome"] == "refused"
+        assert issue.read_tokens == issue.parent_reads == 1
 
 
 @pytest.mark.parametrize("reason", ["", "Private: weakness", "Private: other, not repaired yet"])
