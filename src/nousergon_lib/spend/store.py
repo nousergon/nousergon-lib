@@ -64,14 +64,6 @@ class DocumentStore:
         found = current or previous
         return found[0] if found else None
 
-    def fetch(self, uri: str) -> bytes:
-        """The bytes of another job's object, such as a published balance, with this store's client."""
-        bucket, _, key = uri.removeprefix("s3://").partition("/")
-        try:
-            return self._client.get_object(Bucket=bucket, Key=key)["Body"].read()
-        except ClientError as exc:
-            raise SpendError(f"S3 answered {_code(exc)}") from exc
-
     def save(self, document: Document) -> None:
         """Replace the version last read or written here. After a failed ``save`` that version is not known."""
         condition, self._condition = self._condition, None
