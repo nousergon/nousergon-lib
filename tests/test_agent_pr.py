@@ -1281,7 +1281,7 @@ def test_start_requires_a_track_before_creating_a_milestone(issue):
 
 
 @pytest.mark.parametrize(("count", "level", "reason"), [
-    (21, 3, ""), (28, 4, ""), (37, 5, "Not split because: big\n"),
+    (21, 3, ""), (28, 4, ""), (28, 4, "Not split because: big\n"),
 ])
 def test_a_large_issue_without_a_reason_writes_nothing(issue, count, level, reason):
     body = "Keep all rows together.\n" * count + reason + VALID
@@ -1290,6 +1290,17 @@ def test_a_large_issue_without_a_reason_writes_nothing(issue, count, level, reas
     assert (result["level"], result["demands"]) == (level, count)
     assert result["needs"] == ("Split it: each piece works and can be merged on its own. What depends on another piece "
                                "waits as a comment 'Then: ...' on that piece. Or add a line 'Not split because: ...'.")
+    assert not writes
+
+
+@pytest.mark.parametrize("reason", ["", "Not split because: one shared format\n"])
+def test_level_five_is_always_split_even_with_a_reason(issue, reason):
+    body = "Keep all rows together.\n" * 37 + reason + VALID
+    result, writes = issue(*READY, "--milestone=Next", body=body)
+    assert (result["outcome"], result["reason"]) == ("refused", "too_large")
+    assert (result["level"], result["demands"]) == (5, 37)
+    assert "Level 5 is always split" in result["needs"]
+    assert "Not split because" not in result["needs"]
     assert not writes
 
 

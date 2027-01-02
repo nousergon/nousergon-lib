@@ -1,6 +1,6 @@
 """What an agent may publish and where an issue may start.
 
-Split issues at level 3 or higher before starting or give a reason on a Not split because: line.
+Always split level 5 issues. At levels 3 and 4, split or give a reason on a Not split because: line.
 """
 
 from __future__ import annotations
@@ -89,6 +89,8 @@ def check_start(repository: str, body: str, labels: Sequence[str], *, has_parent
         raise Stopped("refused", "track_missing")
     count = issue_level.demands(body)
     level = issue_level.level_for_count(count)
+    if level == 5:
+        raise Stopped("refused", "too_large", level=level, demands=count, needs="Level 5 is always split.")
     if level >= 3 and issue_level.whole_reason(body) is None:
         raise Stopped("refused", "too_large", level=level, demands=count,
                       needs="Split it: each piece works and can be merged on its own. What depends on another piece "
