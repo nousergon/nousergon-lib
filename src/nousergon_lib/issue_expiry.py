@@ -8,23 +8,26 @@ An issue has a **home** when one of these holds:
 * it is a track (see :mod:`nousergon_lib.issue_ledger`);
 * someone is assigned, its repository is in ``kept_repositories``, or it has one of ``kept_labels``;
 * an open pull request names it;
-* its milestone day has not passed, or its last ``Waiting for: <what> until <YYYY-MM-DD>`` comment still holds;
+* its last ``Waiting for: <what> until <YYYY-MM-DD>`` comment still holds;
+* its milestone day has not passed;
 * it has a work queue label for its repository (``queues``), or another issue in its family has a home.
-  This last rule ends for planned issues the UTC day after their milestone is due. Families follow parents and
-  sub-issues up to, but excluding, a track.
+
+A track is no home for anyone else: a track gives no home to its sub-issues, and it ends a family in :func:`root`.
+A planned issue is one without the label ``ad-hoc``. A milestone whose day has passed ends the week for its planned
+issues: the queue label and the family give no home from the next UTC day (a week due on the Monday is closed from
+Tuesday on). Families follow parents and sub-issues up to, but excluding, a track.
 
 Without a home, a planned issue is due immediately after its week ends. Otherwise the family closes when the last
-eligible issue has been open for ``days`` since creation or reopening. Issues by outsiders and ``ad-hoc`` issues
-are never closed here. A close adds ``label`` and marks the issue "not planned". Without a ``Dropped: <why>`` line
-since reopening, it also explains how to bring it back.
+eligible issue has been open for ``days`` since creation or reopening. An ad hoc issue gets the full ``days``, whoever
+opened it, and is never closed here. A close adds ``label`` and marks the issue "not planned". When the issue's week
+ended, the reason is a person's or a lead's ``Dropped: <why>`` line in the ledger's history after the last reopening;
+without one, the comment says ``Dropped: not finished in <milestone title>.`` and how to bring it back.
 
 Each run writes ``rows.json`` for issues still without a home and for over-age ad hoc issues, with no closing day
 for issues this check cannot close. ``expired`` calls for attention if more closes are due at the limit,
-``unexplained`` for issues closed after their week without a reason, and ``too_old`` for ad hoc issues open longer
-than ``days``, except tracks, kept repositories, current waits and ``unlimited_labels``.
-
-After closing, a published run labels unplanned issues ad-hoc and puts begun ad hoc work on the running sprint.
-``kinds`` counts issues corrected and calls for attention if the shared limit leaves more due.
+``unexplained`` counts what one run closed after its week without such a line, and ``too_old`` counts open issues with
+the label ``ad-hoc`` that were opened (or reopened) more than ``days`` ago and stay open after the run, except tracks,
+kept repositories, current waits and ``unlimited_labels``. ``unexplained`` and ``too_old`` are ``attention`` above 0.
 
 It reads with ``GITHUB_TOKEN``. Without ``--publish`` it closes nothing and prints the rows. With it, it writes with the
 GitHub App of :func:`nousergon_lib.github_app.installation_token`, one repository and issues only for each token. It
@@ -40,11 +43,9 @@ import argparse
 import json
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import cast
-from urllib.error import HTTPError
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -59,7 +60,7 @@ from nousergon_lib.required_env import required_env
 from nousergon_lib.run_check import Measurement, add_arguments, run_check, store_rows
 from nousergon_lib.yaml_strict import load_private
 
-EXPECTED = ("expired", "open", "opened", "closed", "without_home", "unexplained", "too_old", "kinds")
+EXPECTED = ("expired", "open", "opened", "closed", "without_home", "unexplained", "too_old")
 DAY = timedelta(days=1)
 MAX_AGE = timedelta(hours=1)
 
@@ -186,87 +187,6 @@ def _close(one: Thing, past: History, label: str, write: Write, now: datetime, w
     return all(body == text for body in reasons)
 
 
-def kinds(github: GitHub, reading: Reading, opened: Sequence[Thing], tracks: set[Key], closed: set[Key],
-          settings: Settings, ledger: issue_ledger.Settings, write: Write, now: datetime) -> tuple[int, bool]:
-    """Correct each remaining issue at most once against the shared limit."""
-    plans = f"{ledger.org}/{ledger.track_repository}".lower()
-    query = "milestones?state=all&per_page=100"
-    starts: dict[str, datetime] = {}
-    milestones: dict[str, issue_ledger.Json] = {}
-    if ledger.cycle_prefix:
-        # The ledger's _milestones keeps only two plans and discards the description needed for copies.
-        for plan in github.pages(f"/repos/{plans}/{query}"):
-            title = cast("str", plan["title"])
-            if not title.startswith(ledger.cycle_prefix):
-                continue
-            start = issue_ledger._starts(cast("str", plan.get("description") or ""))  # pyright: ignore[reportPrivateUsage]
-            start = start or issue_ledger._time(plan.get("created_at"))  # pyright: ignore[reportPrivateUsage]
-            if start is None:
-                raise ValueError("missing sprint start")
-            due = plan.get("due_on")
-            if due is not None and (not isinstance(due, str) or issue_ledger.as_date(due[:10]) is None):
-                raise ValueError("invalid sprint due date")
-            starts[title] = start
-            milestones[title] = plan
-    running = max((title for title, start in starts.items() if start <= now), key=starts.__getitem__, default=None)
-    local = {plans: milestones[running]} if running else {}
-    corrected = 0
-    for one in opened:
-        if (one.key in tracks or one.key in closed or not one.ours or "sprint" in one.labels
-                or one.repo_name in settings.kept_repositories):
-            continue
-        label = one.milestone is None and AD_HOC not in one.labels
-        begun = one.assignees or one.labels.intersection(ledger.start_labels) or any(
-            pull.is_open for pull in reading.naming.get(one.key, {}).values())
-        move = (running and begun and (one.milestone is None or (
-            AD_HOC in one.labels and one.milestone in starts and starts[one.milestone] < starts[running])))
-        if not label and not move:
-            continue
-        latest = github.one(one.key)
-        if latest != one:
-            continue
-        if len(closed) + corrected >= settings.most:
-            return corrected, True
-        repo = one.key.repo
-        path = f"/repos/{repo}/issues/{one.key.number}"
-        if label:
-            _ = write(one.repo_name, "POST", f"{path}/labels", {"labels": [AD_HOC]})
-        if move and running:
-            lookup = repo not in local
-            if lookup:
-                path_to_plans = f"/repos/{repo}/{query}"
-                found = next((item for item in github.pages(path_to_plans) if item["title"] == running), None)
-                if found is None:
-                    plan = local[plans]
-                    body = {key: plan.get(key) for key in ("title", "due_on", "description") if plan.get(key) is not None}
-                    try:
-                        result = write(one.repo_name, "POST", f"/repos/{repo}/milestones", body)
-                    except HTTPError as exc:
-                        if exc.code != 422:
-                            raise
-                        # Another run may have created it since the list was read.
-                        found = next((item for item in github.pages(path_to_plans) if item["title"] == running), None)
-                        if found is None:
-                            raise
-                    else:
-                        found = cast("issue_ledger.Json", result[0] if isinstance(result, tuple) else result)
-                local[repo] = found
-            number = local[repo]["number"]
-            if type(number) is not int or number <= 0:
-                raise ValueError("invalid milestone number")
-            # A label write or a milestone lookup may have left time for a close or reassignment.
-            if label or lookup:
-                latest = github.one(one.key)
-                if label and latest is not None:
-                    one = replace(one, updated=latest.updated, labels=one.labels | {AD_HOC})
-                if latest != one:
-                    corrected += int(label)
-                    continue
-            _ = write(one.repo_name, "PATCH", path, {"milestone": number})
-        corrected += 1
-    return corrected, False
-
-
 def app_write(repo: str, method: str, path: str, body: Mapping[str, object]) -> object:
     """Write to one repository's issues as the GitHub App. ``repo`` has no owner."""
     token = installation_token(permissions={"issues": "write"}, repositories=[repo])
@@ -305,7 +225,6 @@ def measure(settings: Settings, ledger: issue_ledger.Settings, check_id: str, bu
         rows, closed, stopped, unexplained = expire(
             github, roots, homeless, past, ended, settings, write if publish else None, now, run_id)
     expired = len(closed)
-    corrected, more = kinds(github, reading, opened, tracks, closed, settings, ledger, write, now) if publish else (0, False)
     counts = {"open": len(opened) - expired,
               "opened": sum(one.created >= since for one in issues),
               "closed": sum(one.closed is not None and one.closed >= since for one in issues) + expired,
@@ -321,9 +240,6 @@ def measure(settings: Settings, ledger: issue_ledger.Settings, check_id: str, bu
     return [
         Measurement(key="expired", state="attention" if stopped else "ok", value=expired,
                     detail=f"{expired} closed" + (", and more are due: it stopped at the limit" if stopped else ""),
-                    observed_at=observed, max_age=MAX_AGE, final_at=now),
-        Measurement(key="kinds", state="attention" if more else "ok", value=corrected,
-                    detail=f"{corrected} corrected" + (", and more are due: it stopped at the limit" if more else ""),
                     observed_at=observed, max_age=MAX_AGE, final_at=now),
         Measurement(key="unexplained", state="attention" if unexplained else "ok", value=len(unexplained),
                     detail=f"Closed without a reason: {first}" if first else "0",

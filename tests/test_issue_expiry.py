@@ -5,17 +5,15 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from datetime import timedelta
-from email.message import Message
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError
 
 import pytest
 
 from nousergon_lib import issue_expiry
 from nousergon_lib.run_check import Measurement
 from tests.test_issue_ledger import SPRINTS as LEDGER
-from tests.test_issue_ledger import T0, World, iso, milestone, put
+from tests.test_issue_ledger import T0, World, iso, put
 
 SETTINGS = issue_expiry.Settings(
     days=14, kept_labels=frozenset({"decision"}), kept_repositories=frozenset({"b"}),
@@ -374,121 +372,148 @@ def test_an_issue_in_a_left_out_repository_is_not_read(
     assert not any("/repos/example/old/" in path for path in world.asked)
 
 
-def test_unplanned_work_misses_its_sprint_or_moves_a_planned_issue(world: World, run: Run) -> None:
-    run.settings = SETTINGS.model_copy(update={"most": 10})
-    previous = milestone(world)
-    current = milestone(world, 2, T0 + timedelta(days=7))
-    future = milestone(world, 3, T0 + timedelta(days=14))
-    items = {n: world.add("a", n) for n in range(12, 21)}
-    for n in (13, 14, 16, 18, 19):
-        world.label(items[n], "ad-hoc")
-    _ = world.add("a", 21, body="Closes #13", pull=True)
-    world.label(items[15], "sprint")
-    for n in (16, 17, 18, 19):
-        items[n]["assignees"] = [{"login": "ann"}]
-    put(world, items[16], previous)
-    put(world, items[17], previous)
-    put(world, items[18], {"title": "Release"})
-    put(world, items[19], future)
-    items[20]["author_association"] = "NONE"
-    _ = world.add("b", 1)
-    _ = run(13, publish=False)
-    assert run.written == []
-    found = run(13)["kinds"]
-    assert (found.state, found.value) == ("ok", 3)
-    assert items[12]["labels"] == [{"name": "ad-hoc"}] and items[12]["milestone"] is None
-    assert run.milestones == [{"title": "Sprint 2", "description": current["description"],
-                               "due_on": current["due_on"], "number": 42}]
-    assert items[13]["milestone"] == items[16]["milestone"] == run.milestones[0]
-    assert len(run.written) == 4
-    run.written.clear()
-    assert run(13)["kinds"].value == 0
-    assert run.written == []
+def test_issue_expiry_acceptance(world: World, run: Run) -> None:
+    # Today is 2027-01-05 (35 days after T0 2026-12-01). Week 1 was due on 2027-01-04.
+    run.settings = SETTINGS.model_copy(update={"days": 1, "most": 20})
+    week1 = {"title": "Week 1", "due_on": "2027-01-04T08:00:00Z"}
+    week2 = {"title": "Week 2", "due_on": "2027-01-11T08:00:00Z"}
+
+    # Track #1, sub-issue #2 opened 3 days ago without a milestone: #2 closes, #1 stays open.
+    track = world.add("plans", 1)
+    world.label(track, "track:other")
+    track["body"] = "## Goal\nIt works."
+    sub = world.add("a", 2)
+    under(sub, "plans", 1)
+    sub["created_at"] = iso(T0 + timedelta(days=32))
+    sub["updated_at"] = iso(T0 + timedelta(days=32))
+
+    # #3 on Week 1, with queue label and no comment.
+    item3 = world.add("a", 3)
+    item3["milestone"] = week1
+    world.label(item3, "ready")
+
+    # #4 on Week 1 with a member's comment Dropped: <why>.
+    item4 = world.add("a", 4)
+    item4["milestone"] = week1
+    world.say(item4, "Dropped: the vendor has no such data")
+
+    # #5 on Week 1 with an open pull request that names it.
+    item5 = world.add("a", 5)
+    item5["milestone"] = week1
+    _ = world.add("a", 50, body="Closes #5", pull=True)
+
+    # #6 on Week 1 with Waiting for: the vendor until 2027-01-10.
+    item6 = world.add("a", 6)
+    item6["milestone"] = week1
+    world.say(item6, "Waiting for: the vendor until 2027-01-10")
+
+    # #7 on Week 2, due 2027-01-11.
+    item7 = world.add("a", 7)
+    item7["milestone"] = week2
+
+    # #8 on a milestone without a day.
+    item8 = world.add("a", 8)
+    item8["milestone"] = {"title": "No date", "due_on": None}
+
+    # On 2027-01-04 nothing below closes because of "Week 1".
+    _ = run(34)
+    opened = is_open(world)
+    assert 1 in is_open(world, "plans")
+    assert 3 in opened
+    assert 4 in opened
+    assert 5 in opened
+    assert 6 in opened
+    assert 7 in opened
+
+    # Today 2027-01-05.
+    found = run(35)
+    assert is_open(world, "plans") == [1]
+    opened = is_open(world)
+    assert 2 not in opened
+    assert 3 not in opened
+    assert 4 not in opened
+    assert 5 in opened
+    assert 6 in opened
+    assert 7 in opened
+    assert 8 not in opened
+
+    comments3 = [ev["body"] for ev in world.events[item3["node_id"]] if ev.get("event") == "commented"]
+    assert any(body.startswith("Dropped: not finished in Week 1.") for body in comments3)
+    assert found["unexplained"].value == 1
+    assert found["unexplained"].state == "attention"
+
+    comments4 = [ev["body"] for ev in world.events[item4["node_id"]] if ev.get("event") == "commented"]
+    assert comments4 == ["Dropped: the vendor has no such data"]
+
+    # #6 with until 2027-01-02 closes.
+    world.say(item6, "Waiting for: the vendor until 2027-01-02")
+    _ = run(36)
+    assert 6 not in is_open(world)
 
 
-def test_start_label_schedules_work_too_early_or_duplicates_a_local_milestone(world: World, run: Run) -> None:
-    week = milestone(world, start=T0 + timedelta(days=1))
-    run.milestones.append({**week, "number": 7})
-    item = world.add("a", 1)
-    world.label(item, "started")
-    assert run(0)["kinds"].value == 1
-    assert item["milestone"] is None
-    assert run(1)["kinds"].value == 1
-    assert item["milestone"]["number"] == 7
-    assert len(run.written) == 2
+def test_issue_expiry_too_old_ad_hoc(world: World, run: Run) -> None:
+    # Today is 2027-01-05 in each example, days is 14 for #9 to #11.
+    run.settings = SETTINGS.model_copy(update={"days": 14, "most": 20})
+
+    item9 = world.add("a", 9)
+    world.label(item9, "ad-hoc")
+    world.label(item9, "ready")
+
+    # opened 13 days ago (created day 22, now day 35)
+    item9["created_at"] = iso(T0 + timedelta(days=22))
+    item9["updated_at"] = iso(T0 + timedelta(days=22))
+    found = run(35)
+    assert 9 in is_open(world)
+    assert found["too_old"].value == 0
+    assert found["too_old"].state == "ok"
+
+    # opened 15 days ago
+    item9["created_at"] = iso(T0 + timedelta(days=20))
+    item9["updated_at"] = iso(T0 + timedelta(days=20))
+    found = run(35)
+    assert 9 in is_open(world)
+    assert found["too_old"].value == 1
+    assert found["too_old"].state == "attention"
+    assert "#9" in found["too_old"].detail
+    assert "15 days" in found["too_old"].detail
+    rows9 = [row for row in run.rows if row["number"] == 9]
+    assert rows9 and rows9[0]["closes_on"] is None
 
 
-def test_corrections_exceed_the_limit_or_hide_remaining_work(world: World, run: Run) -> None:
-    run.settings = SETTINGS.model_copy(update={"most": 1})
-    _ = world.add("a", 1)
-    world.now += timedelta(days=15)
-    _ = world.add("a", 2)
-    _ = world.add("a", 3)
-    found = run(15)
-    assert found["expired"].value == 1
-    assert (found["kinds"].state, found["kinds"].value) == ("attention", 0)
-    kinds = run(15)["kinds"]
-    assert (kinds.state, kinds.value) == ("attention", 1)
-    assert "more are due" in kinds.detail
-    kinds = run(15)["kinds"]
-    assert (kinds.state, kinds.value) == ("ok", 1)
+def test_issue_expiry_too_old_exclusions(world: World, run: Run) -> None:
+    # #10 like #9 at 15 days, with a label in unlimited_labels, or with Waiting for until 2027-01-10: too_old is 0.
+    run.settings = SETTINGS.model_copy(update={"days": 14, "most": 20, "unlimited_labels": frozenset({"permanent"})})
+
+    item10 = world.add("a", 10)
+    world.label(item10, "ad-hoc")
+    world.label(item10, "ready")
+    item10["created_at"] = iso(T0 + timedelta(days=20))
+    item10["updated_at"] = iso(T0 + timedelta(days=20))
+    world.label(item10, "permanent")
+    found = run(35)
+    assert 10 in is_open(world)
+    assert found["too_old"].value == 0
+
+    # with Waiting for: the vendor until 2027-01-10
+    item11 = world.add("a", 11)
+    world.label(item11, "ad-hoc")
+    world.label(item11, "ready")
+    item11["created_at"] = iso(T0 + timedelta(days=20))
+    item11["updated_at"] = iso(T0 + timedelta(days=20))
+    world.say(item11, "Waiting for: the vendor until 2027-01-10")
+    found = run(35)
+    assert 11 in is_open(world)
+    assert found["too_old"].value == 0
 
 
-def test_corrections_touch_changed_closed_or_missing_issues(world: World, run: Run, monkeypatch: pytest.MonkeyPatch) -> None:
-    changed, closed, _ = (world.add("a", n) for n in range(1, 4))
-    lists = issue_expiry.kinds
-
-    def change(*args: Any) -> Any:
-        changed["updated_at"] = iso(world.now + timedelta(minutes=1))
-        world.close(closed)
-        del world.items["a", 3]
-        return lists(*args)
-
-    monkeypatch.setattr(issue_expiry, "kinds", change)
-    assert run(1)["kinds"].value == 0
-    assert run.written == []
-
-
-def test_concurrent_milestone_creation_leaves_begun_work_unscheduled(
-        world: World, run: Run, monkeypatch: pytest.MonkeyPatch) -> None:
-    week = milestone(world)
-    item = world.add("a", 1)
-    world.label(item, "started")
-    write = run.write
-
-    def race(repo: str, method: str, path: str, body: Mapping[str, object]) -> object:
-        if path.endswith("/milestones"):
-            run.milestones.append({**week, "number": 9})
-            raise HTTPError(path, 422, "already exists", Message(), None)
-        return write(repo, method, path, body)
-
-    monkeypatch.setattr(run, "write", race)
-    assert run(1)["kinds"].value == 1
-    assert item["milestone"]["number"] == 9
-    assert {"name": "ad-hoc"} in item["labels"]
-
-
-def test_milestone_creation_races_with_an_issue_close(world: World, run: Run, monkeypatch: pytest.MonkeyPatch) -> None:
-    _ = milestone(world)
-    item = world.add("a", 1)
-    world.label(item, "ad-hoc")
-    world.label(item, "started")
-    write = run.write
-
-    def close(repo: str, method: str, path: str, body: Mapping[str, object]) -> object:
-        result = write(repo, method, path, body)
-        if path.endswith("/milestones"):
-            world.close(item)
-        return result
-
-    monkeypatch.setattr(run, "write", close)
-    assert run(1)["kinds"].value == 0
-    assert item["milestone"] is None
-
-
-def test_invalid_sprint_day_is_copied_to_another_repository(world: World, run: Run) -> None:
-    milestone(world)["due_on"] = "invalid"
-    world.label(world.add("a", 1), "started")
-    with pytest.raises(ValueError, match="invalid sprint due date"):
-        _ = run(1)
-    assert run.written == []
+def test_issue_expiry_bot_gets_full_days(world: World, run: Run) -> None:
+    # #11 opened by a bot 3 days ago without any home, and days is 14: it stays open.
+    run.settings = SETTINGS.model_copy(update={"days": 14, "most": 20})
+    item = world.add("a", 11)
+    item["user"] = {"login": "robot[bot]", "type": "Bot"}
+    item["author_association"] = "NONE"
+    item["created_at"] = iso(T0 + timedelta(days=32))
+    item["updated_at"] = iso(T0 + timedelta(days=32))
+    found = run(35)
+    assert 11 in is_open(world)
+    assert found["expired"].value == 0
