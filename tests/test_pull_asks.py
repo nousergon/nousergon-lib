@@ -298,6 +298,16 @@ def test_a_merge_takes_its_date_from_a_body_without_its_step(github: Replies) ->
         (DECIDE, "Orders.", "2026-07-01T00:00:00-07:00"), (SAY, None, None)]
 
 
+@pytest.mark.parametrize("linked", [False, True])
+def test_a_step_that_is_too_long_postpones_a_merge_that_is_ready(github: Replies, linked: bool) -> None:
+    body = f"Your step: {'a' * 301}\nDue: 2026-07-01"
+    github[PULL]["body"] = "Closes #5" if linked else body
+    add_issue(github, 5, body)
+    now = datetime(2026, 1, 2, 8, tzinfo=UTC)
+    result, = pull_asks.measure("acme", "ask:merge", "reviewer", BUCKET, "pull-asks", True, now)
+    assert result.detail == "1 ready; 1 without a sentence for the owner: widgets#1 (too long)"
+
+
 def test_an_ask_of_a_later_day_is_lost_or_looks_due(github: Replies) -> None:
     github["/search/issues"] = []
     add_issue(github, 7)
@@ -499,6 +509,7 @@ def test_githubs_answer_about_another_item_finishes_a_step(github: Replies) -> N
     ("Closes #5", None, None),
     (f"<!-- {MERGE} -->", None, None),
     ("Your step: " + "a" * 301, None, None),
+    ("Closes #5", "Your step: " + "a" * 301, None),
 ])
 def test_the_owner_reads_a_raw_title_or_a_hidden_text(
         github: Replies, own: str, closed: str | None, say: str | None) -> None:
@@ -508,6 +519,21 @@ def test_the_owner_reads_a_raw_title_or_a_hidden_text(
     row, = published("rows")["rows"]
     assert row["say"] == (say.removeprefix("Your step: ") if say else None)
     assert ("1 without a sentence for the owner: widgets#1" in published("latest")["summary"]) is (say is None)
+    assert ("widgets#1 (too long)" in published("latest")["summary"]) is ("a" * 301 in own + (closed or ""))
+    assert "too_long" not in row
+
+
+def test_an_issue_that_nobody_needs_to_read_stops_the_list(github: Replies, monkeypatch: pytest.MonkeyPatch) -> None:
+    add_issue(github, 5, MERGE)
+    github[PULL]["body"] = "Closes #5, closes #6"
+    reply = pull_asks.api_json
+
+    def api(method: str, path: str, token: str) -> tuple[object, str]:
+        assert not path.endswith("/issues/6")
+        return reply(method, path, token)
+
+    monkeypatch.setattr(pull_asks, "api_json", api)
+    assert pull_asks.main(ARGS) == 0
 
 
 def test_an_ask_loses_its_command_or_its_file(github: Replies) -> None:

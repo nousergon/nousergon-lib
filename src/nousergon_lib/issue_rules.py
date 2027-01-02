@@ -13,7 +13,9 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal, cast
 
-from nousergon_lib import issue_level
+from nousergon_lib import issue_level, pull_asks
+from nousergon_lib.gates import closes_when
+from nousergon_lib.gates.clause import ClauseMisconfiguredError
 
 
 class Stopped(Exception):
@@ -21,7 +23,8 @@ class Stopped(Exception):
 
     def __init__(self, outcome: Literal["refused", "failed"], reason: str, **fields: object) -> None:
         super().__init__(reason)
-        self.outcome, self.reason, self.fields = outcome, reason, fields
+        self.outcome: Literal["refused", "failed"] = outcome
+        self.reason, self.fields = reason, fields
 
 
 def _gitleaks(text: str, *, publication: bool) -> list[str]:
@@ -81,6 +84,26 @@ def check_text(text: str) -> None:
         raise Stopped("failed", "scan_unavailable") from None
     if found:
         raise Stopped("refused", "private_text", found=found)
+
+
+def check_ask(body: str | None, *, issue: bool) -> None:
+    """Refuse an ask whose step the owner would not see, or an issue that nothing would ever close."""
+    problem = pull_asks.step_problem(body)
+    if problem == "missing":
+        raise Stopped("refused", "ask_step_missing", needs="a line 'Your step: ...' that tells the owner what to do")
+    if problem == "too_long":
+        raise Stopped("refused", "ask_step_too_long",
+                      needs=f"the line 'Your step: ...' in at most {pull_asks.SENTENCE} characters")
+    if not issue:
+        return
+    try:
+        ends = bool(closes_when.parse(body or ""))
+    except ClauseMisconfiguredError:
+        ends = False
+    if not ends:
+        raise Stopped("refused", "ask_end_missing",
+                      needs=f"one line 'Closes-when: ...' with {', '.join(closes_when.KINDS)}. An issue that the owner's own "
+                            "command closes names itself: 'Closes-when: issue-closed:OWNER/NAME#N'")
 
 
 def check_start(repository: str, body: str, labels: Sequence[str], *, has_parent: bool) -> bool:

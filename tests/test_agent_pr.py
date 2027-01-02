@@ -88,7 +88,7 @@ class GitHub:
         for suffix, answer in {
             "/pulls/7/reviews?per_page=100&page=1": self.reviews,
             "/pulls/7": {**self.pull},
-            "/labels?per_page=100": [{"name": name} for name in ("bug", "task", "ready:shipru", "ad-hoc")],
+            "/labels?per_page=100": [{"name": name} for name in ("bug", "task", "ready:shipru", "ad-hoc", "gate:operator")],
             "/issues/7": {"id": 70, "labels": [{"name": "keep"}, {"name": "task"}]},
             "/issues/8": {"id": 80, "sub_issues_summary": {"total": 0}},
             "/issues/9": {"pull_request": {}},
@@ -529,6 +529,30 @@ def test_provider_error_text_and_token_stay_out_of_the_log(case):
     assert "secret-token" not in case.output
 
 
+def test_a_pull_request_asks_the_owner_without_a_step_or_loses_its_label(case, tmp_path):
+    assert case.run("open", label=agent_pr.ASK_LABEL)["reason"] == "ask_step_missing"
+    assert case.github.writes == []
+    (tmp_path / "body.md").write_text("Your step: A wrong price stops the order.\n")
+    there = {"number": 7, "html_url": "u", "head": {"sha": "s"}, "user": {"type": "Bot"}}
+    case.github.posted = {**there, "body": "Your step: A wrong price stops the order.\n"}
+    assert case.run("open", label=agent_pr.ASK_LABEL)["pull"] == 7
+    assert case.github.writes[1:] == [ASK]
+    case.github.posted = _refusal(422)
+    case.github.open_pulls = [{**there, "body": None}]
+    result = case.run("open", label=agent_pr.ASK_LABEL)
+    assert (result["reason"], result["pull"], result["failed_step"]) == ("ask_step_missing", 7, "label")
+    assert ASK not in case.github.writes[2:]
+
+
+def test_a_writer_frees_its_own_change_from_the_review_or_reads_a_secret_in_the_log(case, capsys):
+    for label in ("complexity:low", "ZQ-secret"):
+        with pytest.raises(SystemExit):
+            case.run("open", label=label)
+        said = capsys.readouterr()
+        assert label not in said.out + said.err
+    assert case.github.writes == []
+
+
 @pytest.mark.parametrize("extra", [{"head": "main"}, {"head": "a..b"}, {"title": " "}, {"body-file": "/dev/null"}])
 def test_bad_input_opens_nothing(case, extra):
     assert case.run("open", **extra)["reason"] == "input"
@@ -848,6 +872,46 @@ def issue(tmp_path, monkeypatch, capsys):
     run.contents = {"": []}
     run.reads = []
     return run
+
+
+OWNER_STEP = "Your step: Run it, so that the report can go out."
+OWNER_COMMAND = "Your command: bash keys.sh"
+ASKING = ("issue-create", "--title=Keys", f"--label={agent_pr.ASK_LABEL}")
+
+
+def test_an_ask_with_a_command_stays_open_after_the_owner_closed_it(issue):
+    body = f"{OWNER_STEP}\n{OWNER_COMMAND}\n"
+    result, writes = issue(*ASKING, body=body)
+    assert (result["outcome"], result["number"]) == ("ok", 7)
+    assert writes[1:] == [("PATCH", f"{ISSUES}/7", {"body": f"{body}\nCloses-when: issue-closed:acme/app#7\n"})]
+
+
+def test_an_ask_gets_a_second_end_or_keeps_a_broken_one(issue):
+    body = f"{OWNER_STEP}\n{OWNER_COMMAND}\nCloses-when: check-ok:keys\n"
+    result, writes = issue(*ASKING, body=body)
+    assert result["outcome"] == "ok" and len(writes) == 1
+    result, writes = issue(*ASKING, body=body.replace("check-ok:", ""))
+    assert result["reason"] == "ask_end_missing" and len(writes) == 1
+
+
+def test_an_ask_whose_end_was_not_written_is_lost(issue):
+    issue.failed_link = f"{ISSUES}/7"
+    result, _ = issue(*ASKING, body=f"{OWNER_STEP}\n{OWNER_COMMAND}")
+    assert (result["outcome"], result["number"], result["failed_step"]) == ("failed", 7, "closes_when")
+
+
+@pytest.mark.parametrize(("options", "reason"), [
+    ([f"--label-add={agent_pr.ASK_LABEL}"], "ask_step_missing"),
+    (["--label-add=bug"], "ask_step_missing"),
+    (["--label-remove=gate:operator"], None),
+    (["--state=closed"], None),
+    (["--label-add=ready:shipru"], "cases_missing"),
+])
+def test_an_edit_leaves_an_open_ask_without_its_step_or_cannot_end_it(issue, options, reason):
+    issue.current.update(labels=[{"name": agent_pr.ASK_LABEL}], body="## Files\nnew create")
+    result, writes = issue("issue-edit", "--number=7", *options)
+    assert result.get("reason") == reason
+    assert len(writes) == (reason is None)
 
 
 CONTENTS = "/repos/acme/app/contents/"
