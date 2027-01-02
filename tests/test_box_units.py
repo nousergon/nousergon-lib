@@ -6,7 +6,7 @@ import errno
 import json
 import os
 import stat
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -79,7 +79,8 @@ def host(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 
 def recorded(monkeypatch: pytest.MonkeyPatch, loaded: str, installed: str, shown: str,
-             journal: str | CommandFailed | None = None) -> list[list[str]]:
+             journal: str | CommandFailed | None = None,
+             commands: Mapping[str, str | Mapping[str, Sequence[Sequence[str]]]] | None = None) -> list[list[str]]:
     """``example-alias.service`` is another name of ``example-job.service``; only ``example-`` units are the operator's."""
     calls: list[list[str]] = []
 
@@ -90,6 +91,11 @@ def recorded(monkeypatch: pytest.MonkeyPatch, loaded: str, installed: str, shown
             if isinstance(journal, CommandFailed):
                 raise journal
             return journal
+        if argv[0] == "busctl":
+            told = (commands or {}).get(argv[4].rpartition("/")[2], {})
+            return told if isinstance(told, str) else "\n".join(
+                json.dumps({"type": "a(sasbttttuii)", "data": [[line[0], line, False, 0, 0, 0, 0, 0, 0, 0] for line in told.get(name, [])]})
+                for name in argv[6:])
         if argv[2] == "--property=Id,FragmentPath":
             names = [name.replace("-alias", "-job") for name in argv[4:]]
             return "\n\n".join(f"Id={name}\nFragmentPath={'/etc' if name.startswith('example-') else '/usr/lib'}/systemd/system/{name}"
@@ -132,6 +138,8 @@ def test_a_missing_value_is_null_and_never_zero(host: None, monkeypatch: pytest.
         ["systemctl", "show", "--property=Id,FragmentPath", "--", "example-job.service", "example-worker@one.service"],
         ["systemctl", "show", "--timestamp=unix", "--property=" + ",".join(box_units.PROPERTIES), "--",
          "example-job.service", "example-worker@one.service"],
+        *(["busctl", "--json=short", "get-property", "org.freedesktop.systemd1", f"/org/freedesktop/systemd1/unit/{unit}",
+           "org.freedesktop.systemd1.Service", *box_units.COMMANDS] for unit in ("example_2djob_2eservice", WORKER)),
     ]
     with pytest.raises(ValidationError):
         document.rows[0].tasks = 0
@@ -152,7 +160,7 @@ def test_a_unit_that_gave_no_answer_makes_the_record_unknown(
     status, _, findings = derive([measured], ("systemd-read",), NOW, NOW)
     assert status == "error"  # run_check represents an unknown measurement as an error record
     assert findings[0]["key"] == "systemd-read"
-    assert len(calls) == (4 if loaded else 2)
+    assert len([call for call in calls if call[0] == "systemctl"]) == (4 if loaded else 2)
 
 
 @pytest.mark.parametrize("shown", [
@@ -188,7 +196,7 @@ def test_the_operators_units_are_read_by_where_their_file_is_also_when_systemd_u
     document, measured, _ = box_units.read_units(CONFIG, NOW)
     assert [row.unit for row in document.rows] == ["example-job.service"]
     assert measured.state == "ok"
-    assert calls[-1][-2:] == ["--", "example-job.service"]
+    assert calls[-2][-2:] == ["--", "example-job.service"]
 
 
 @pytest.mark.parametrize("kind,active", [("timer", "active"), ("slice", "active"), ("service", "failed")])
@@ -547,6 +555,143 @@ def test_a_unit_that_shows_a_credential_to_other_users_is_a_finding_that_never_r
         assert secrets.condition == "unit_secrets"
     box_units.measure(CONFIG, NOW, publish=False)
     assert SECRET not in secrets.detail + document.model_dump_json() + capsys.readouterr().out
+
+
+WORKER = "example_2dworker_40one_2eservice"  # example-worker@one.service, as systemd spells it in its D-Bus path
+
+
+def command(text: str | list[str]) -> list[str]:
+    """The arguments of one command; ``-c`` is a shell's, and any other text has no argument with white space."""
+    if isinstance(text, str):
+        text = ["-c", text[3:]] if text.startswith("-c ") else text.split(" ")
+    return ["/bin/sh" if text[0] == "-c" else "/opt/example/bin/worker", *text]
+
+
+@pytest.mark.parametrize("text", [
+    f"--token {SECRET}",
+    f"--api-key {SECRET} --quiet",
+    f"-password {SECRET}",
+    f"--api-key={SECRET}",
+    f"--env=API_KEY={SECRET}",
+    f"-c export GITHUB_TOKEN='{SECRET}'; exec worker",
+    f"--url postgresql://app:{SECRET}@db.example/app",
+    f"--url=https://api.example/v1?size=9&access_token={SECRET}",
+    # Another parameter behind the value does not excuse it.
+    f"--url=https://api.example/v1?access_token={SECRET}&user=$USER",
+    f"--set=db_password={SECRET},user=$USER",
+    f"-c A_TOKEN={SECRET};USER=$NAME worker",
+    f"--token=-{SECRET}",  # a generated token can begin with a dash
+    f"A_TOKEN=-{SECRET}",
+    f"--env=API_KEY=-{SECRET}",
+    f'-c worker "--token" {SECRET}',
+    f"-c worker '-password' '{SECRET}'",
+    f'-c worker --args="--api-key {SECRET}"',
+    f"-c exec /usr/bin/env bash -o pipefail -ec 'worker --token {SECRET}'",
+    f"-c worker # it's late\nA_TOKEN={SECRET} worker",  # an apostrophe in a comment opens no quote
+    # A program takes these signs as they are; only a shell cuts at them.
+    f"--password=-&{SECRET}",
+    f"--password=;{SECRET}",
+    f"--password &{SECRET}",
+    f"-c PASSWORD='-;{SECRET}' worker",
+    f"-c worker --set=\"PASSWORD=-)\" --password '{SECRET} with spaces'",
+    f"A_TOKEN={SECRET}$USER",
+    f"-c first\n\nGITHUB_TOKEN={SECRET} worker",
+    f"-c A_TOKEN=$(read it){SECRET} worker",  # fixed text behind a command
+    f"-c A_TOKEN=`read it`{SECRET} worker",
+    f"-c worker --url postgresql://app:$(read it){SECRET}@db.example/app",
+    f"-c A_TOKEN=${{A_TOKEN:-{SECRET}}} worker",  # the value when the variable is empty
+    f"-c worker --token \"$(read --password '{SECRET}')\"",  # within a command that is filled in
+    "-c A_TOKEN='pw$" + SECRET.replace("-", "") + "' worker",  # no reference: the quotes or the backslash make it a plain $
+    "-c A_TOKEN=pw\\$" + SECRET.replace("-", "") + " worker",
+    "-c worker --password '&&;|()'",
+    "-c worker --password \\&\\&",
+    ["--password", f"{SECRET} with spaces"],
+    [f"--password={SECRET} with spaces"],
+    ["run", f"worker --token {SECRET}"],
+])
+@pytest.mark.parametrize("name", ["ExecStart", "ExecStopPost"])
+def test_a_credential_on_a_command_line_is_found_and_never_repeated(
+    host: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], text: str | list[str], name: str,
+) -> None:
+    recorded(monkeypatch, "example-worker@one.service\nexample-job.service", "", RUNNING + "\n\n" + FINISHED, commands={
+        WORKER: {name: [command("--quiet"), command(text), command("last")], "ExecReload": [command(text)]}})
+    document, measured, secrets = box_units.read_units(CONFIG, NOW)
+    assert (measured.state, secrets.state) == ("ok", "attention")
+    assert secrets.detail == "example-worker@one.service: credential on a command line"
+    _ = box_units.measure(CONFIG, NOW, publish=False)
+    assert SECRET not in secrets.detail + document.model_dump_json() + capsys.readouterr().out
+
+
+@pytest.mark.parametrize("text", [
+    "--key-file /run/example/key --token-file x --bypass x",
+    "-c TOKEN=$(read it) worker",
+    '-c export API_KEY="$(read it)"; API_TOKEN=`read` worker --token "$API_KEY"',
+    "NAME_TOKEN=/run/example/token",
+    "--api-token ROUTER_CONSUMER_EXAMPLE",  # a pointer key of the config, spelled as an option
+    "--env=ROUTER_CREDENTIAL_SECRET=ROUTER_CONSUMER_EXAMPLE",
+    "--token --quiet",
+    "--quiet --token",
+    "--unit=example-token other",
+    "--url=https://api.example/v1?access_token=none&user=me",
+    "--url=https://api.example/v1?access_token=$API_TOKEN&user=me",
+    "--set=api_token=$API_TOKEN,user=me",
+    "--token - --password=-",  # read from standard input
+    "--url=https://api.example/v1?access_token=&user=me",
+    '-c PASSWORD=""; worker first',
+    '-c PASSWORD=; worker first',
+    '-c worker --token "" first',
+    "-c worker --token | first",
+    '-c A_TOKEN=$(/opt/example/bin/read-it --long) worker; B_TOKEN="$(/opt/example/bin/read-it --long)" worker',
+    '-c worker "--token" "$API_TOKEN"',
+    '-c worker --token "$(read it)" --password `read` --api-key=""',
+    '--command=["worker","--token","--quiet"]',
+    '-c GITHUB_TOKEN=none; CODEX_KEY="sk-$EXAMPLE_API_KEY" DB_PASSWORD="sk-$DB_PASS" worker',
+    "-c printf A_TOKEN=%s\\\\nB_TOKEN=%s\\\\n $a $b",
+    "--url postgresql://app:${DB_PASS}@db.example/app",
+    "-c worker --token\nexample-command --long",  # the next line is another command
+    "-c A_TOKEN=\\\n$EXAMPLE_TOKEN_OF_THE_JOB worker",  # the shell joins the two lines
+    f"-c worker # once A_TOKEN={SECRET}\n# and --token {SECRET}\nworker",
+    "-c A_TOKEN=${A_TOKEN:-} B_TOKEN=${B_TOKEN:-$OTHER} C_TOKEN=${C_TOKEN:?is not set at all} worker",
+    "-c worker \"$(read \"it)\" --long)\" --token \"$(read 'a)' \"b)\")\"",  # a bracket within quotes ends nothing
+    "-c A_TOKEN=$HOME/.config/example/token worker",
+    "-c remote example 'A_TOKEN=$EXAMPLE worker --quiet --long'",  # a script within the script
+    ["run", "A_TOKEN=$(read it) worker --quiet --long"],
+    ["--token", "$(read it) and more text"],
+])
+def test_a_command_line_without_a_literal_credential_is_no_finding(
+    host: None, monkeypatch: pytest.MonkeyPatch, text: str | list[str],
+) -> None:
+    recorded(monkeypatch, "example-worker@one.service", "", RUNNING, commands={WORKER: {"ExecStart": [command(text)]}})
+    _, measured, secrets = box_units.read_units(CONFIG, NOW)
+    assert (measured.state, secrets.state, secrets.detail) == ("ok", "ok", "no unit holds a credential")
+
+
+@pytest.mark.parametrize("told", [
+    "",
+    "not JSON",
+    '{"type":"a(sasbttttuii)","data":[]}',  # one answer for six properties
+    "\n".join(['{"type":"s","data":"anything"}'] * 6),
+])
+def test_command_lines_that_systemd_does_not_tell_are_unknown_and_not_healthy(
+    host: None, monkeypatch: pytest.MonkeyPatch, told: str,
+) -> None:
+    recorded(monkeypatch, "example-worker@one.service", "", RUNNING, commands={WORKER: told})
+    _, measured, secrets = box_units.read_units(CONFIG, NOW)
+    assert (measured.state, secrets.state) == ("ok", "unknown")
+    assert secrets.detail == "not measured: example-worker@one.service: command lines not read"
+
+
+def test_a_script_that_cannot_be_split_is_unknown_and_hides_no_credential_behind_it(
+    host: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broken = command("-c worker 'without an end")
+    recorded(monkeypatch, "example-worker@one.service", "", RUNNING, commands={WORKER: {"ExecStart": [broken, broken]}})
+    _, _, secrets = box_units.read_units(CONFIG, NOW)
+    assert (secrets.state, secrets.detail) == ("unknown", "not measured: example-worker@one.service: ExecStart= not parsed")
+    recorded(monkeypatch, "example-worker@one.service", "", RUNNING,
+             commands={WORKER: {"ExecStart": [broken, command(f"--token {SECRET}")]}})
+    _, _, secrets = box_units.read_units(CONFIG, NOW)
+    assert (secrets.state, secrets.detail) == ("attention", "example-worker@one.service: credential on a command line")
 
 
 def test_two_environment_files_are_both_read(host: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

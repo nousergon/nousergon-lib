@@ -28,8 +28,9 @@ its instances are kept. ``show`` writes its timestamps as ``@<seconds>``, but no
 stays a local date whatever ``--timestamp`` says. So that one comes from ``list-timers``, in microseconds.
 
 A second measurement, ``unit-secrets``, is ``attention`` when a unit holds a literal credential where others can
-read it: in ``Environment=``, which ``systemctl show`` prints to every local user, or in an ``EnvironmentFile`` that
-other users can read. A literal credential is a URL with its password, or a value under a key that names one
+read it: in ``Environment=`` or on a command line (``ExecStart=`` and its siblings), which systemd tells every local
+user, or in an ``EnvironmentFile`` that other users can read. A literal credential is a URL with its password, or a
+value under a key that names one
 (ending in TOKEN, SECRET, SECRET_KEY, ACCESS_KEY, API_KEY, PRIVATE_KEY, PASSWORD, PASSWD, PASS or DSN) that is not a
 pointer. A pointer is a path, an SSM or ARN name or a reference (``$VAR``, a ``%`` specifier). A key whose value is
 the bare name of a credential that the job looks up (``EXAMPLE_CREDENTIAL_SECRET=ROUTER_CONSUMER_X``) is listed in
@@ -39,6 +40,11 @@ unknown, unless the check, run unprivileged, cannot reach it because a directory
 unit's own user, gives no search to its group or others and carries no ACL: no other user reaches that file. An absent
 file exposes nothing. An unknown record names each unit, file and reason it could not measure. The values are compared in memory only; the
 finding names the unit and the kind.
+
+On a command line the forms are ``KEY=value``, ``--key=value``, ``--key value`` and a URL with its password, also in the
+script of ``sh -c``, read by the shell's rules for quotes and comments. A value that is filled in later (``$VAR``,
+``$(command)``), ``-`` and ``none`` are no credential, but 8 or more characters of fixed text beside such a part are one.
+Other forms, such as a list in JSON, a header or a text that the script feeds to a program, aren't read.
 
 With ``log_agent_config``, the path of the Amazon CloudWatch agent's JSON file, a third measurement, ``unit-logs``, is
 ``attention`` when a service's name fits none of the file's journald selections, so what it writes never leaves the host.
@@ -74,7 +80,7 @@ from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Literal, Protocol, cast
+from typing import Annotated, Literal, NamedTuple, Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter
 
@@ -86,6 +92,8 @@ from nousergon_lib.fleet_check_result import CHECKS_PREFIX, failure_location
 from nousergon_lib.host_release import CommandFailed, run_command, template
 from nousergon_lib.run_check import Measurement, run_check
 
+#: A service's command lines, as properties of ``org.freedesktop.systemd1.Service``.
+COMMANDS = ("ExecStartPre", "ExecStart", "ExecStartPost", "ExecReload", "ExecStop", "ExecStopPost")
 #: The properties read for every unit, in one call.
 PROPERTIES = (
     "Id", "LoadState", "ActiveState", "SubState", "Result", "UnitFileState", "InvocationID", "TriggeredBy",
@@ -98,6 +106,21 @@ REPEATED = frozenset({"EnvironmentFiles"})
 #: A key that names a credential, by its end only: ``GITHUB_TOKEN`` is one, ``GITHUB_TOKEN_FILE`` is a pointer.
 CREDENTIAL_SUFFIX = r"(?:TOKEN|SECRET|SECRET_KEY|ACCESS_KEY|API_KEY|PRIVATE_KEY|PASSWORD|PASSWD|PASS|DSN)"
 SECRET_KEY = re.compile(CREDENTIAL_SUFFIX + "$", re.IGNORECASE)
+#: The same for an option, whole words only: ``--api-key`` is one, ``--bypass`` and ``--token-file`` are not.
+SECRET_OPTION = re.compile(r"^-(?:[^=]*[-_.])?" + CREDENTIAL_SUFFIX.replace("_", "[-_]") + "$", re.IGNORECASE)
+#: The option behind which a program takes a script: ``sh -c``, ``bash -ec``.
+SCRIPT_OPTION = re.compile(r"^-[a-z]*c$")
+#: Where the next assignment begins in a list: ``a=1,b=2``, ``https://host/?a=1&b=2``, ``a=%s\\nb=%s``.
+NEXT_ASSIGNMENT = re.compile(r"(?:[?&,;]|\\n)(?=[\w.-]+=)")
+#: Stands in a word for what is filled in later. No argument can hold this character.
+FILLED = "\0"
+#: What is filled in outside a script: ``${VAR}``, and a whole value that begins with ``$``.
+REFERENCE = re.compile(r"\$\{[^}]*\}|(?:^|(?<==))\$[^&,;]*")
+#: The same in a shell's script. ``${VAR:-text}`` is no reference but its text, which stands there itself.
+SHELL_DEFAULT = re.compile(r"\$\{\w+:?[-=+]")
+SHELL_REFERENCE = re.compile(r"\$(?:\{[^}]*\}|\w+|[@*#?$!-])")
+#: So much fixed text beside a reference is a credential itself. Less is its prefix, as in ``sk-$VAR``.
+FIXED_TEXT = 8
 # Look ahead so a pointer containing another assignment cannot hide that assignment.
 LOG_VALUE = re.compile(CREDENTIAL_SUFFIX + r"""(?:\\?['"])?\s*[:=]\s*(?=((?:"[^"]*"|'[^']*')(?=[\s,;}\]]|$)|\S+))""",
                        re.IGNORECASE)
@@ -130,6 +153,12 @@ class _Timer(BaseModel):
 
 
 _TIMERS = TypeAdapter(list[_Timer])
+
+
+class _CommandLines(BaseModel):
+    """What ``busctl --json=short`` says of one property: each command's program, its arguments, and how it last ran."""
+
+    data: list[tuple[str, list[str], bool, int, int, int, int, int, int, int]]
 
 
 class Config(CheckSettings):
@@ -369,15 +398,190 @@ def _blocks(answer: str) -> list[dict[str, str]]:
     return blocks
 
 
+def _literal(key: str, value: str, pointer_keys: frozenset[str]) -> bool:
+    """Whether a key names a credential and its value is one, not a pointer to it."""
+    return bool(SECRET_KEY.search(key) and value and key not in pointer_keys and not POINTER.match(value))
+
+
 def _holds_credential(pairs: Iterable[str], pointer_keys: frozenset[str]) -> bool:
     """Whether any ``KEY=value`` holds a literal credential. The values are compared here and never kept."""
     for pair in pairs:
         key, _, value = pair.partition("=")
-        if URL_PASSWORD.search(value):
-            return True
-        if SECRET_KEY.search(key) and value and key not in pointer_keys and not POINTER.match(value):
+        if URL_PASSWORD.search(value) or _literal(key, value, pointer_keys):
             return True
     return False
+
+
+class _Word(NamedTuple):
+    """A word of a command, with :data:`FILLED` for each part that is filled in later."""
+
+    text: str
+    #: Whether it began with a quote, as a script within a script does: ``bash -c 'worker --token x'``.
+    quoted: bool = False
+
+
+#: Ends a command within a script, so that what follows is no value of the word before.
+_BREAK = _Word("")
+
+
+class _Script:
+    """A shell's script, split into words by the shell's own rules for quotes, comments and its signs.
+
+    :mod:`shlex` splits too, but doesn't say which ``$`` was quoted and so is a plain character."""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self._at = 0
+
+    def words(self, end: str = "") -> list[_Word]:
+        """The words up to ``end``, which closes a command within the script, and after them those of such commands."""
+        found: list[_Word] = []
+        within: list[_Word] = []
+        word: str | None = None
+        quoted = False
+        quote = ""
+        defaults = groups = 0
+        while self._at < len(self._text):
+            sign = self._text[self._at]
+            self._at += 1
+            if quote == "'":
+                if sign == quote:
+                    quote = ""
+                else:
+                    word = (word or "") + sign
+            elif sign == end and (sign == "`" or not (quote or groups)):
+                break
+            elif sign == "\\":
+                escaped = self._text[self._at:self._at + 1]
+                self._at += 1
+                if escaped != "\n":  # the shell joins the two lines
+                    word = (word or "") + (sign if quote and escaped not in '$`"\\' else "") + escaped
+            elif sign == "`" or self._text.startswith("$(", self._at - 1):
+                self._at += sign == "$"
+                within += [_BREAK, *self.words("`" if sign == "`" else ")")]
+                word = (word or "") + FILLED
+            elif sign == "$" and (default := SHELL_DEFAULT.match(self._text, self._at - 1)):
+                self._at = default.end()
+                defaults += 1
+            elif sign == "$" and (reference := SHELL_REFERENCE.match(self._text, self._at - 1)):
+                self._at = reference.end()
+                word = (word or "") + FILLED
+            elif sign == "}" and defaults:
+                defaults -= 1
+            elif sign == '"' or (sign == "'" and not quote):
+                quoted = quoted or word is None
+                quote = "" if quote else sign
+                word = word or ""
+            elif quote or not (sign in " \t\n;&|<>()" or (sign == "#" and word is None)):
+                word = (word or "") + sign
+            else:
+                if word is not None:
+                    found.append(_Word(word, quoted))
+                    word, quoted = None, False
+                if sign == "#":
+                    self._at = (self._text + "\n").find("\n", self._at)
+                elif sign not in " \t":
+                    found.append(_BREAK)
+                groups += (sign == "(") - (sign == ")")
+        else:
+            if quote or end:
+                raise ValueError("a script does not end")
+        return [*found, *([] if word is None else [_Word(word, quoted)]), *within]
+
+
+def _spread(words: Iterable[_Word]) -> Generator[_Word]:
+    """Each word, and behind it the words of the command that it holds: ``'worker --token x'``, ``--args="--token x"``."""
+    for word in words:
+        yield word
+        text = word.text if word.quoted else word.text.partition("=")[2]
+        if re.search(r"\s", text):
+            try:
+                inner = _Script(text).words()
+            except ValueError:  # a plain text, not a script
+                inner = [_Word(part) for part in text.split()]
+            yield _BREAK
+            yield from _spread(inner)
+            yield _BREAK
+
+
+def _command_words(arguments: Sequence[str]) -> list[_Word]:
+    """The words of one command. Each argument is one, and so are the words of an argument that is a script."""
+    words: list[_Word] = []
+    for before, argument in zip(["", *arguments], arguments):
+        if SCRIPT_OPTION.match(before):
+            words += [_BREAK, *_spread(_Script(argument).words()), _BREAK]
+        elif re.search(r"\s", argument):
+            words += [_Word(REFERENCE.sub(FILLED, argument), quoted=True), *list(_spread([_Word(argument, quoted=True)]))[1:]]
+        else:
+            words.append(_Word(REFERENCE.sub(FILLED, argument)))
+    return words
+
+
+def _fixed(value: str) -> bool:
+    """Whether a value on a command line stands there itself, and isn't filled in later, ``-`` (read it) or ``none``."""
+    left = value.replace("%s", FILLED).replace(FILLED, "")  # printf fills in %s
+    return left.lower() not in ("", "-", "none") and (left == value or len(left) >= FIXED_TEXT)
+
+
+def _assignments(word: _Word) -> Generator[tuple[str, str]]:
+    """Each ``KEY=value`` in a word. One with white space holds one value at most; its other words are judged apart."""
+    if re.search(r"\s", word.text):
+        if not word.quoted:
+            key, _, value = word.text.partition("=")
+            yield key, value
+        return
+    for part in NEXT_ASSIGNMENT.split(word.text):
+        left = part
+        while "=" in left:  # --env=API_TOKEN=x: the value stands behind each of them
+            key, _, left = left.partition("=")
+            yield key, left
+
+
+def _command_holds_credential(arguments: Sequence[str], pointer_keys: frozenset[str]) -> bool:
+    """Whether a command holds a literal credential: a URL's password, ``KEY=value``, ``--key=value`` or ``--key value``."""
+    words = _command_words(arguments)
+    pairs = [(word.text, following.text) for word, following in zip(words, words[1:])
+             if SECRET_OPTION.match(word.text) and not following.text.startswith("-")]  # that is the next option
+    for word in words:
+        if any(_fixed(found[0].split(":", 2)[2].removesuffix("@")) for found in URL_PASSWORD.finditer(word.text)):
+            return True
+        pairs += [(key, value) for key, value in _assignments(word) if SECRET_OPTION.match(key) or not key.startswith("-")]
+    pointers = frozenset(key.upper() for key in pointer_keys)
+    # What is filled in is cut already, so a ``$`` that is left is a plain character and makes no pointer.
+    return any(_fixed(value) and _literal(key.lstrip("-").replace("-", "_").upper(),
+                                          value.lstrip(FILLED).replace("$", "x"), pointers)
+               for key, value in pairs)
+
+
+def _commands(unit: str) -> dict[str, list[list[str]]]:
+    """The arguments of each command of a service, by property.
+
+    They come from systemd's D-Bus interface, one by one. ``systemctl show`` joins them with spaces, so a line break in
+    one could pass for the next property, and nobody could tell where an argument ends."""
+    # systemd writes each sign but a letter, or a digit behind the first place, as ``_`` and its code.
+    path = re.sub(r"^[0-9]|[^A-Za-z0-9]", lambda sign: "".join(f"_{byte:02x}" for byte in sign[0].encode()), unit)
+    answer = run_command(["busctl", "--json=short", "get-property", "org.freedesktop.systemd1",
+                          f"/org/freedesktop/systemd1/unit/{path}",
+                          "org.freedesktop.systemd1.Service", *COMMANDS]).split("\n")
+    return {name: [arguments for _, arguments, *_ in _CommandLines.model_validate_json(line).data]
+            for name, line in zip(COMMANDS, answer, strict=True)}
+
+
+def _command_findings(unit: str, pointer_keys: frozenset[str]) -> tuple[list[str], list[str]]:
+    """As :func:`_secret_findings`, for a service's command lines. Each command is judged, whatever the others hold."""
+    try:
+        commands = _commands(unit)
+    except (CommandFailed, OSError, ValueError):
+        return [], ["command lines not read"]
+    exposed = False
+    problems: dict[str, None] = {}
+    for name, lines in commands.items():
+        for arguments in lines:
+            try:
+                exposed = _command_holds_credential(arguments, pointer_keys) or exposed
+            except ValueError:
+                problems[f"{name}= not parsed"] = None
+    return ["credential on a command line"] if exposed else [], list(problems)
 
 
 def _file_holds_credential(path: str, pointer_keys: frozenset[str]) -> bool:
@@ -430,8 +634,8 @@ def _unreached(path: str, owners: frozenset[int]) -> str | None:
 def _secret_findings(values: Mapping[str, str], pointer_keys: frozenset[str]) -> tuple[list[str], list[str]]:
     """What in one unit exposes a credential, by kind only, and what could not be measured, by path and reason.
 
-    A literal credential in ``Environment=`` is a finding whatever any file's mode: ``systemctl show`` prints it to
-    every local user. One in an environment file that others can read is one too. An absent file exposes nothing,
+    A literal credential in ``Environment=`` is a finding whatever any file's mode:
+    ``systemctl show`` prints it to every local user. One in an environment file that others can read is one too. An absent file exposes nothing,
     whether or not the unit may start without it."""
     found: list[str] = []
     problems: list[str] = []
@@ -471,6 +675,9 @@ def _secrets_measurement(blocks: Mapping[str, Mapping[str, str]], complete: bool
     unread: list[str] = []
     for name, values in sorted(blocks.items()):
         found, problems = _secret_findings(values, pointer_keys)
+        if name.endswith(".service"):
+            for known, more in zip((found, problems), _command_findings(name, pointer_keys)):
+                known += more
         unread += [f"{name}: {problem}" for problem in problems]
         named += [f"{name}: {kind}" for kind in found]
     if named:
