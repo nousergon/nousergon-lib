@@ -48,7 +48,7 @@ starts, and a unit whose first line comes later is left out. Nor is one with ``m
 
 ``cpu_pct_interval`` is the share of the whole host that a unit used since the previous scan. For it each published
 scan is kept in ``$STATE_DIRECTORY``, which systemd sets for a unit with ``StateDirectory=``. It is null without that
-folder, on the first scan, and when the unit started again in between, because its counter then began at 0.
+folder, on the first scan, while another run has the folder, and when the unit started again in between, because its counter then began at 0.
 
 With --publish, failed.json lists up to 40 failed services and the last 30 lines of each failed
 invocation. A line that may hold a credential is withheld. An unreadable journal gives null lines
@@ -59,6 +59,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import fcntl
 import importlib
 import json
 import math
@@ -69,7 +70,8 @@ import shlex
 import stat
 import sys
 import tomllib
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Literal, Protocol, cast
@@ -264,12 +266,16 @@ def _host() -> Host:
                 mem_total_bytes=memory.get("MemTotal:"), mem_available_bytes=memory.get("MemAvailable:"))
 
 
-def _previous(state: Path | None) -> Document | None:
-    """The scan before this one, or None when there is none that can be read."""
+def _previous(state: Path | None) -> tuple[datetime, Document] | None:
+    """The scan before this one and its time, or None when there is none that can be read."""
+    if state is None:
+        return None
     try:
-        return None if state is None else Document.model_validate_json((state / PREVIOUS).read_bytes())
+        document = Document.model_validate_json((state / PREVIOUS).read_bytes())
+        at = datetime.fromisoformat(document.generated_utc)
     except (OSError, ValueError):
         return None
+    return (at, document) if at.tzinfo is not None else None
 
 
 def _with_interval(row: Row, before: Row | None, seconds: float, cpus: int | None) -> Row:
@@ -574,6 +580,26 @@ def _log(step: str, **fields: object) -> None:
                       "run_id": os.environ.get("INVOCATION_ID"), **fields}), flush=True)
 
 
+@contextmanager
+def _claimed(state: Path | None) -> Generator[Path | None]:
+    """The state folder for this run alone, from its own time to its write, so an older scan never replaces a newer one.
+    None when there is no folder or another run has it: this run then gives no interval and keeps nothing. The kernel
+    frees the lock with the process, and a lock on the folder leaves no file behind."""
+    handle = None
+    try:
+        if state is not None:
+            handle = os.open(state, os.O_RDONLY)
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        _log("kept", state="failed", error=failure_location(exc))
+        state = None
+    try:
+        yield state
+    finally:
+        if handle is not None:
+            os.close(handle)
+
+
 def _keep(state: Path, document: Document) -> None:
     """Keep this scan for the next one's interval. A failure costs the next interval, never this run."""
     try:
@@ -587,8 +613,9 @@ def measure(config: Config, now: datetime, publish: bool, state: Path | None = N
     document, measured, secrets = read_units(config, now)
     before = _previous(state)
     if before is not None:
-        seconds = (now - datetime.fromisoformat(before.generated_utc)).total_seconds()
-        earlier = {row.unit: row for row in before.rows}
+        at, last = before
+        seconds = (now - at).total_seconds()
+        earlier = {row.unit: row for row in last.rows}
         document.rows = [_with_interval(row, earlier.get(row.unit), seconds, document.host.vcpus) for row in document.rows]
     _log("read", state=measured.state, units=len(document.rows), unit_secrets=secrets.state)
     if publish:
@@ -624,13 +651,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     config, publish = loaded
     folder = os.environ.get("STATE_DIRECTORY")
     state = Path(folder) if folder else None
-    now = datetime.now(timezone.utc)  # before run_check starts, which refuses an ok that became final later
-    return run_check(
-        config.check_id, lambda: measure(config, now, publish, state), label="Host units",
-        expected=("systemd-read", "unit-secrets", *(("unit-logs",) if config.log_agent_config else ())),
-        bucket=config.bucket, cadence_minutes=config.cadence_minutes, grace_minutes=config.grace_minutes,
-        publish=publish,
-    )
+    with _claimed(state) if publish else nullcontext(state) as state:  # only a published scan is kept
+        now = datetime.now(timezone.utc)  # before run_check starts, which refuses an ok that became final later
+        return run_check(
+            config.check_id, lambda: measure(config, now, publish, state), label="Host units",
+            expected=("systemd-read", "unit-secrets", *(("unit-logs",) if config.log_agent_config else ())),
+            bucket=config.bucket, cadence_minutes=config.cadence_minutes, grace_minutes=config.grace_minutes,
+            publish=publish,
+        )
 
 
 if __name__ == "__main__":

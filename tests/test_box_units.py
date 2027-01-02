@@ -283,11 +283,17 @@ def test_a_unit_that_started_again_gets_no_invented_cpu_share(
     assert _shares(monkeypatch, stored, tmp_path, [(NOW, _used(20)), again]) == [None, None]
 
 
+@pytest.mark.parametrize("broken", [
+    ("}", ""), (NOW.isoformat(), "yesterday"), (NOW.isoformat(), NOW.replace(tzinfo=None).isoformat()),
+], ids=["cut-off", "no-time", "time-without-a-zone"])
 def test_a_lost_or_broken_last_scan_costs_one_cpu_share_only(
-    host: None, monkeypatch: pytest.MonkeyPatch, stored: list[dict[str, str | bytes]], tmp_path: Path
+    host: None, monkeypatch: pytest.MonkeyPatch, stored: list[dict[str, str | bytes]], tmp_path: Path,
+    broken: tuple[str, str]
 ) -> None:
     assert _shares(monkeypatch, stored, tmp_path, [(NOW, _used(20))]) == [None]
-    (tmp_path / "previous.json").write_text('{"rows": [', encoding="utf-8")
+    last = tmp_path / "previous.json"
+    assert broken[0] in last.read_text(encoding="utf-8")
+    last.write_text(last.read_text(encoding="utf-8").replace(*broken), encoding="utf-8")
     assert _shares(monkeypatch, stored, tmp_path, [
         (LATER, _used(50)), (LATER + timedelta(seconds=900), _used(86))]) == [None, 1.0]
 
@@ -414,6 +420,12 @@ def test_cli_prints_record_and_publish_uses_rehearsal_namespace(
     output = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [line["step"] for line in output] == ["read", "published", "check"]
     assert all(line["run_id"] == "example-run" for line in output[:2])
+    kept = (tmp_path / "previous.json").read_bytes()
+    with box_units._claimed(tmp_path) as alone:  # an overlapping run publishes, and leaves the kept scan alone
+        assert alone == tmp_path
+        assert box_units.main(["--config", str(config), "--publish"]) == 0
+    assert (tmp_path / "previous.json").read_bytes() == kept
+    assert json.loads(stored[2]["Body"])["rows"][0]["cpu_pct_interval"] is None
 
 
 SECRET = "hunter2-example-value"
