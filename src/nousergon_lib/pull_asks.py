@@ -9,12 +9,16 @@ Each row has the owner's own text, from lines that somebody wrote for him::
     Your command: bash ~/Downloads/keys.sh
     Your link: https://example.com/keys.sh
     Holds up: Every order waits for it.
+    Repaired: The script used the wrong sign-in.
+
+While an open item carries step-failed, agent is true and the check asks for attention after 24 hours.
+Otherwise back gives the repair from the same body as the step, if both lines are present.
 
 A pull request takes the step, what it holds up and its due day from its own body or the first issue it closes with a step.
 An ask may have the command and the link too.
 ``holds`` says what stands still until he did the step, so that he can be called for it. Null means that it can wait. ``say``
-and ``holds`` are the sentences as they were written: whoever shows them makes them safe for the place. Without the line ``say`` is null, the record
-names the item, and the check asks for attention once one has waited for ``UNSAID_HOURS``.
+and ``holds`` are the sentences as they were written: whoever shows them makes them safe for the place. Without the line ``say`` is null.
+Unless an agent has the step, the record names the item and asks for attention once one has waited for ``UNSAID_HOURS``.
 
 A merge that he can't do yet has no row. The record names it with the reason and asks for attention after the same time. It also names
 each pull request whose text leaves the merge to him (``Merge: Brian`` or ``Merge: owner``) without the label, at once. Somebody then
@@ -66,10 +70,13 @@ MAX_AGE = timedelta(hours=2)
 PAGE = 100
 #: So long may an item stay without the owner's sentence before somebody has to look.
 UNSAID_HOURS = 6
+FAILED = "step-failed"
+AGENT_HOURS = 24
 DONE_HOURS = 24
 DONE_ROWS = 5
 OWNER_TIME = ZoneInfo("America/Los_Angeles")
 STEP = re.compile(r"^Your step:[ \t]*(\S.{0,299})$", re.MULTILINE)
+REPAIRED = re.compile(r"^Repaired:[ \t]*(\S.{0,299})$", re.MULTILINE)
 HOLDS = re.compile(r"^Holds up:[ \t]*(\S.{0,299})$", re.MULTILINE)
 COMMAND = re.compile(r"^Your command:[ \t]*`?([^\s`][^`\n]*?)`?[ \t]*$", re.MULTILINE)
 LINK = re.compile(r"^Your link:[ \t]*(https://\S+)[ \t]*$", re.MULTILINE)
@@ -140,6 +147,7 @@ class _Pull(BaseModel):
 
 
 class _Issue(BaseModel):
+    labels: list[_Label]
     body: str | None
     created_at: AwareDatetime
 
@@ -166,6 +174,7 @@ class _Listed(BaseModel, extra="allow"):
     command: str | None
     since: str | None
     done: AwareDatetime | None = None
+    back: str | None = None
 
 
 class _Before(BaseModel):
@@ -306,10 +315,12 @@ def _issue(get: Get, repo: str, number: int) -> _Issue | None:
         return None
 
 
-def _said(body: str) -> dict[str, str | None]:
+def _said(body: str, agent_since: str | None) -> dict[str, object]:
     """The owner's step and what waits for it, which belong together and so come from one text."""
     say = _line(STEP, body)
-    return {"say": say, "holds": _line(HOLDS, body) if say else None}
+    return {"say": say, "holds": _line(HOLDS, body) if say else None,
+            "agent": agent_since is not None, "agent_since": agent_since,
+            "back": _line(REPAIRED, body) if say and agent_since is None else None}
 
 
 def _merge_body(get: Get, body: str, repo: str) -> str:
@@ -333,18 +344,19 @@ def _starts(day: str | None, today: date) -> str | None:
     return datetime.combine(due, day_time(), OWNER_TIME).isoformat()
 
 
-def _since(get: Get, repo: str, number: int, label: str) -> str:
+def _since(get: Get, repo: str, number: int, labels: set[str]) -> dict[str, str]:
     events = map(_Event.model_validate, pages(get, f"/repos/{repo}/issues/{number}/events"))
-    latest: _Event | None = None
+    latest: dict[str, _Event] = {}
     for event in events:
         if event.event in ("labeled", "unlabeled"):
             if not event.label:
                 raise ValueError("missing label")
-            if event.label.name == label and (latest is None or event.created_at >= latest.created_at):
-                latest = event
-    if latest is None or latest.event != "labeled":
+            name = event.label.name
+            if name in labels and (name not in latest or event.created_at >= latest[name].created_at):
+                latest[name] = event
+    if any(name not in latest or latest[name].event != "labeled" for name in labels):
         raise ValueError("no current label event")
-    return latest.created_at.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    return {name: event.created_at.astimezone(UTC).isoformat().replace("+00:00", "Z") for name, event in latest.items()}
 
 
 def _item(repo: str, number: int) -> str:
@@ -384,11 +396,12 @@ def _grade(get: Get, repo: str, number: int, label: str, reviewer: str, today: d
         return "missing review"
     body = _plain(pull.body)
     text = _merge_body(get, body, repo)
+    since = _since(get, repo, number, labels & {label, FAILED})
     return {
         "kind": "merge", "item": _item(repo, number), "url": pull.html_url, "title": pull.title,
-        **_said(text), "link": None,
+        **_said(text, since.get(FAILED)), "link": None,
         "why": _why(body), "step": "command" if failed else "button",
-        "command": _command(repo, number, sha, failed), "since": _since(get, repo, number, label),
+        "command": _command(repo, number, sha, failed), "since": since[label],
         "starts": _starts(_line(DUE, text), today), "done": None,
     }
 
@@ -411,10 +424,12 @@ def _asks(get: Get, bucket: str, check_id: str, today: date) -> Iterator[dict[st
         issue = _issue(get, ask.repo, ask.number)
         body = _plain(issue.body if issue else None)
         command = _line(COMMAND, body)
+        failed = issue and any(label.name == FAILED for label in issue.labels)
+        agent_since = _since(get, ask.repo, ask.number, {FAILED})[FAILED] if failed else None
         yield {
             "kind": "ask", "item": _item(ask.repo, ask.number),
             "url": f"https://github.com/{ask.repo}/issues/{ask.number}", "title": ask.title,
-            **_said(body), "link": _line(LINK, body),
+            **_said(body, agent_since), "link": _line(LINK, body),
             "why": "", "step": "command" if command else "open", "command": command,
             "since": issue.created_at.isoformat() if issue else None,
             "starts": _starts(ask.due, today), "done": None,
@@ -455,7 +470,7 @@ def _done(get: Get, before: Sequence[_Listed], waiting: set[object], now: dateti
             # GitHub answers with another address for an item that was moved.
             at = _ended(item) if item.html_url.lower() == row.url.lower() else None
         if at and at > now - timedelta(hours=DONE_HOURS):
-            found.append((at, {**row.model_dump(), "holds": None, "starts": None, "done": at.isoformat(),
+            found.append((at, {**row.model_dump(), "agent": False, "holds": None, "starts": None, "done": at.isoformat(),
                                "command": row.command if row.kind == "ask" else None}))
     found.sort(key=lambda one: one[0], reverse=True)
     return [row for _, row in found[:DONE_ROWS]]
@@ -467,8 +482,8 @@ def measure(owner: str, label: str, reviewer: str, bucket: str, check_id: str, p
     counts: Counter[str] = Counter()
     hidden: list[str] = []
 
-    def overdue(since: object) -> bool:
-        return since is None or datetime.fromisoformat(str(since)) < now - timedelta(hours=UNSAID_HOURS)
+    def overdue(since: object, hours: int = UNSAID_HOURS) -> bool:
+        return since is None or datetime.fromisoformat(str(since)) < now - timedelta(hours=hours)
 
     try:
         token = os.environ["GITHUB_TOKEN"]
@@ -490,27 +505,40 @@ def measure(owner: str, label: str, reviewer: str, bucket: str, check_id: str, p
             counts[result] += 1
             if result not in (GONE, DRAFT):
                 hidden.append(f"{_item(repo, number)} ({result})")
-                late = overdue(_since(get, repo, number, label)) or late
+                late = overdue(_since(get, repo, number, {label})[label]) or late
         unlabelled = [f"{item} (no label)" for item in _unlabelled(get, owner, label)]
         hidden += unlabelled
         rows.sort(key=lambda row: str(row["since"]))
-        counts["ready"] = sum(row["starts"] is None for row in rows)
+        counts["ready"] = 0
         if with_asks is not None:
             if with_asks == check_id or not re.fullmatch(r"[A-Za-z0-9._-]+", with_asks):
                 raise ValueError("expected a separate open asks check id")
             rows.extend(_asks(get, bucket, with_asks, today))
-            counts["asks"] = sum(row["kind"] == "ask" and row["starts"] is None for row in rows)
-        later = sum(row["starts"] is not None for row in rows)
-        if later or with_asks is not None:
-            counts["later"] = later
+            counts["asks"] = counts["later"] = 0
+        stalled: list[str] = []
+        unsaid: list[dict[str, object]] = []
+        for row in rows:
+            since = row.pop("agent_since")
+            if since is not None:
+                counts["with an agent"] += 1
+                if overdue(since, AGENT_HOURS):
+                    stalled.append(str(row["item"]))
+                continue
+            if row["starts"] is not None:
+                counts["later"] += 1
+            else:
+                counts["asks" if row["kind"] == "ask" else "ready"] += 1
+            if row["say"] is None:
+                unsaid.append(row)
         done = _done(get, _before(bucket, check_id, now), {row["url"] for row in rows}, now)
     except Exception as exc:  # noqa: BLE001 - keep the last complete rows
         state, detail = "unknown", f"owner list could not be read: {failure_location(exc)}"
     else:
         store_rows(check_id, [*rows, *done], bucket=bucket, now=now, publish=publish)
-        unsaid = [row for row in rows if row["say"] is None]
-        late = late or bool(unlabelled) or any(overdue(row["since"]) for row in unsaid)
+        late = late or bool(stalled) or bool(unlabelled) or any(overdue(row["since"]) for row in unsaid)
         state, detail = "attention" if late else "ok", ", ".join(f"{count} {reason}" for reason, count in sorted(counts.items()))
+        if stalled:
+            detail += f"; with an agent over {AGENT_HOURS} hours: " + ", ".join(stalled)
         if unsaid:
             detail += f"; {len(unsaid)} without a sentence for the owner: " + ", ".join(str(row["item"]) for row in unsaid)
         if hidden:
