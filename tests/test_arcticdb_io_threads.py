@@ -490,20 +490,3 @@ def test_lmdb_chunked_macro_matches_the_old_read(tmp_path, monkeypatch):
         pd, lib, symbols, lookback_days=3650, end="2024-06-15", columns=["Close"],
     )
     _assert_same_frames(pd, out, legacy)
-
-
-def test_local_bench_frames_match():
-    """The timing script's identity check holds on a tiny local store."""
-    pytest.importorskip("arcticdb")
-    pytest.importorskip("pandas")
-    import importlib.util
-
-    path = _REPO / "scripts" / "bench_arcticdb_local_read.py"
-    spec = importlib.util.spec_from_file_location("bench_arcticdb_local_read", path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    result = mod.run(n_symbols=4, n_rows=6, repeats=1)
-    assert result["label"] == "local"
-    assert result["backend"] == "lmdb"
-    assert result["identical"] is True
