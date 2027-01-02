@@ -10,7 +10,8 @@ transaction reads it all, and the table ``copy_info`` says which (``copied_at``,
 run the old one, which says its age.
 
 With ``--log-group``, the query in ``--log-units-sql`` names failed units in its ``unit`` column, without .service.
-Before listing rows, add their last day of CloudWatch logs as ``failure_log``. A log failure leaves the copy available.
+Before listing rows, add their last day of CloudWatch logs as ``failure_log``. A unit whose log can't be read is
+counted in the measurement, which is then unknown; the lines of the others stay. A log failure leaves the copy available.
 
 ``--rows-sql`` names a YAML file with either ``sql``, one query stored as ``rows.json``, or ``lists``, a mapping from
 names to queries stored as ``<name>.json`` beside the copy. Names match ``[a-z][a-z0-9-]*`` except ``latest``, the verdict.
@@ -37,7 +38,7 @@ from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import NotRequired, Protocol, TypedDict, cast
+from typing import Literal, NotRequired, Protocol, TypedDict, cast
 from uuid import uuid4
 
 from krepis.rehearsal import namespaced_key, rehearsal_token
@@ -180,7 +181,7 @@ def _tail(logs: _Logs, group: str, unit: str, now: datetime) -> deque[tuple[str,
     raise OverflowError("log pages exhausted before the newest events")
 
 
-def _failure_log(file: Path, group: str, query: Path, now: datetime) -> str:
+def _failure_log(file: Path, group: str, query: Path, now: datetime) -> tuple[Literal["ok", "unknown"], str]:
     with closing(sqlite3.connect(f"{file.as_uri()}?mode=ro", uri=True)) as made:
         cursor = made.execute(_query(query))
         column = [item[0] for item in cursor.description].index("unit")
@@ -188,16 +189,23 @@ def _failure_log(file: Path, group: str, query: Path, now: datetime) -> str:
     valid = [name for name in names if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9@_.-]{1,120}", name)]
     units = dict.fromkeys(valid)
     lines: list[tuple[str, str, str]] = []
+    unreadable: list[str] = []
     if units:
         logs = cast("_Logs", importlib.import_module("boto3").client("logs"))
         for unit in units:
-            lines.extend(_tail(logs, group, unit, now))
+            try:
+                lines.extend(_tail(logs, group, unit, now))
+            except Exception as exc:  # noqa: BLE001 - one unit must not hold up another
+                unreadable.append(failure_location(exc))
     lines.sort(key=lambda row: datetime.fromisoformat(row[1]))
     with closing(sqlite3.connect(file)) as made, made:
         _ = made.execute("BEGIN")  # roll back the table too if an insert fails
         _ = made.execute("CREATE TABLE failure_log (unit, at, line)")
         _ = made.executemany("INSERT INTO failure_log VALUES (?, ?, ?)", lines)
-    return f"{len(units)} units, {len(lines)} lines, {len(names) - len(valid)} skipped"
+    detail = f"{len(units)} units, {len(lines)} lines, {len(names) - len(valid)} skipped"
+    if unreadable:
+        return "unknown", f"{detail}, {len(unreadable)} unreadable: {unreadable[0]}"
+    return "ok", detail
 
 
 def measure(schema: str, bucket: str, check_id: str, publish: bool, now: datetime, rows_sql: Path | None = None,
@@ -211,8 +219,7 @@ def measure(schema: str, bucket: str, check_id: str, publish: bool, now: datetim
             rows = copy(database_url, schema, file)
             if log_group is not None and log_units_sql is not None:
                 try:
-                    log_detail = _failure_log(file, log_group, log_units_sql, now)
-                    log_state = "ok"
+                    log_state, log_detail = _failure_log(file, log_group, log_units_sql, now)
                 except Exception as exc:  # noqa: BLE001 - logs must never hold up the copy
                     log_state, log_detail = "unknown", failure_location(exc)
                 step_log(check_id, FAILURE_LOG, run_id, state=log_state, detail=log_detail)
