@@ -1651,6 +1651,71 @@ def test_an_issue_off_the_sprint_stays_lost_until_restored_or_moved_later(world:
     assert ledger.run(settings=SPRINTS)["lost"].value == 0
 
 
+def test_an_issue_that_gets_the_ad_hoc_label_looks_lost_or_counts_twice(world: World) -> None:
+    week = milestone(world)
+    item = world.add("a", 1)
+    put(world, item, week)
+    original = snapshots(world)
+    world.label(item, "ad-hoc")
+    row = snapshots(world, original)["Sprint 1"]
+    assert [one["state"] for one in row["items"]] == ["open"] and row["ad_hoc"] == []
+    world.close(item)
+    counts = snapshots(world, original)["Sprint 1"]["counts"]
+    assert (counts["left"], counts["finished"], counts["ad_hoc"]) == (0, 1, 0)
+
+
+def test_planned_work_vanishes_when_its_old_ad_hoc_label_comes_back(world: World) -> None:
+    week = milestone(world)
+    item = world.add("a", 1)
+    world.label(item, "ad-hoc")
+    put(world, item, week)
+    world.label(item, "ad-hoc", on=False)
+    original = snapshots(world)
+    world.label(item, "ad-hoc")
+    row = snapshots(world, original)["Sprint 1"]
+    assert [(one["item"], one["state"]) for one in row["items"]] == [("a#1", "open")] and row["ad_hoc"] == []
+
+
+def test_work_put_back_after_the_start_counts_as_expected_from_the_start(world: World) -> None:
+    week = milestone(world)
+    item = world.add("a", 1)
+    put(world, item, week)
+    original = snapshots(world)
+    world.now += timedelta(hours=1)
+    put(world, item, None)
+    put(world, item, week)
+    world.label(item, "ad-hoc")
+    counts = snapshots(world, original)["Sprint 1"]["counts"]
+    assert (counts["planned"], counts["added"]) == (0, 1)
+
+
+def test_an_issue_that_left_the_plan_and_came_back_as_ad_hoc_work_looks_lost(world: World) -> None:
+    week = milestone(world)
+    item = world.add("a", 1)
+    put(world, item, week)
+    original = snapshots(world)
+    put(world, item, None)
+    world.label(item, "ad-hoc")
+    put(world, item, week)
+    row = snapshots(world, original)["Sprint 1"]
+    assert row["items"] == [] and [one["item"] for one in row["ad_hoc"]] == ["a#1"]
+
+
+def test_an_issue_taken_off_before_the_start_looks_lost_after_the_sprint_was_renamed(world: World) -> None:
+    start = T0 + timedelta(hours=2)
+    week = milestone(world, start=start)
+    off, stays = world.add("a", 1), world.add("a", 2)
+    for item in off, stays:
+        put(world, item, week | {"title": "Plan of the week"})
+        item["milestone"] = week
+    draft = snapshots(world)
+    put(world, off, None)
+    world.say(stays, "Not done: waits for a key")
+    world.now = start + timedelta(hours=1)
+    row = snapshots(world, draft)["Sprint 1"]
+    assert [(one["item"], one["why"]) for one in row["items"]] == [("a#2", "waits for a key")]
+
+
 def test_a_lost_issue_still_warns_after_the_due_date_or_sprint_closure(world: World) -> None:
     item = world.add("a", 1)
     put(world, item, milestone(world))
