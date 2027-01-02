@@ -27,8 +27,8 @@ before this key refuses such a release, so the release that brings this version 
 
 `release` names one version and its lock's checksum, or the `versions` the host may take by itself, as a shell
 pattern (`Release`). The host then takes the newest release that matches (`newest_release`), writes its version and
-checksum into the release's own copy of this file, and proves it as any other. To hold a version, name it in place of
-the pattern. As with the keys above, every deployer that runs must know `versions` before a file uses it.
+checksum into the release's own copy of this file, and proves it as any other. It never takes an older one than the
+one that runs. To hold a version or go back to one, name it in place of the pattern. As with the keys above, every deployer that runs must know `versions` before a file uses it.
 
 `check_unit` writes the template unit `<name>@.service` for a product that runs many `run_check` monitors (`CheckUnit`),
 and `timers` writes one timer for each entry of its `at` and enables it, so `enable` does not list those (`Timers`).
@@ -700,6 +700,8 @@ def choose(config: Path, current: Path | None, token: Callable[[], str]) -> str 
         return None
     if release.version:
         raise Refused("deploy.release names a version and versions: remove one")
+    if config.is_symlink():  # the line would be written into another file
+        raise Refused("the configuration is a symlink, so the version can't be written into it")
     running = load(current, other_release=True).release.version if current else None
     credential = token()
 
@@ -1500,9 +1502,6 @@ def _check_product(
     package = block.package
     if not package:
         raise Refused("deploy.package is missing: it names what deploy.release.version is the version of")
-    installed = run([python, "-I", "-c", "import importlib.metadata as m, sys; print(m.version(sys.argv[1]))", package])
-    if installed != release.version:
-        raise Refused("the lock installs another version of deploy.package than deploy.release.version")
     values = {"release": built, "config": built / "config" / file.name, "repository": source}
     checks = {f"check.yaml: commands[{number}]": _filled(argv, values) for number, argv in enumerate(extra.commands)}
     host_deploy = [python, "-I", "-m", "nousergon_lib.host_deploy", "--config", str(values["config"])]

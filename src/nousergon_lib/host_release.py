@@ -940,16 +940,23 @@ class Deployer:
         )
         if not re.fullmatch(r"[0-9a-f]{40,64}", commit) or not re.fullmatch(r"[0-9a-f]{40,64}", release):
             raise Refused("git names no commit or folder id")
-        if self.spec.choose is not None:
-            current = linked(self.spec.root / "current")
-            if version := self.spec.choose(self.spec.checkout / self.spec.config_path, current, self.run):
-                self.log("choose", "ok", version=version)
-                release = f"{release}-{version}"
         self.log("fetch", "ok", commit=commit, release=release)
         return release
 
+    def choose(self, head: str) -> str:
+        """The id of the release to run for the fetched `head`: with the version, where the configuration leaves it to
+        the host."""
+        current = linked(self.spec.root / "current")
+        config = self.spec.checkout / self.spec.config_path
+        version = self.spec.choose(config, current, self.run) if self.spec.choose else None
+        if version is None:
+            return head
+        self.log("choose", "ok", version=version)
+        return f"{head}-{version}"
+
     def build(self, release: Path) -> None:
-        """Stage configuration and units with the release's own tooling."""
+        """Stage configuration and units with the release's own tooling. The lock must install the version that the
+        configuration names, because that is the one that is published as live."""
         config = self.spec.checkout / self.spec.config_path
         folder = config.parent.resolve()
         for number, path in enumerate(sorted(folder.rglob("*"))):  # copied content the folder's tree id would not cover
@@ -958,7 +965,12 @@ class Deployer:
         staged = release.with_name(release.name + ".new")
         shutil.rmtree(staged, ignore_errors=True)
         _ = shutil.copytree(config.parent, staged / "config")
-        (staged / "venv").symlink_to(self.venv(self.spec.load_pin(config)))
+        pin = self.spec.load_pin(config)
+        (staged / "venv").symlink_to(self.venv(pin))
+        if pin.package:
+            read = "import importlib.metadata as m, sys; print(m.version(sys.argv[1]))"
+            if self.run([str(staged / "venv/bin/python"), "-I", "-c", read, pin.package]) != pin.version:
+                raise Refused("the lock installs another version of deploy.package than deploy.release.version")
         self.spec.render_units(staged, staged / "systemd", self.run)
         units = self.units(staged)
         (units or Units()).check(staged / "systemd", staged=units is None)
@@ -1598,9 +1610,15 @@ class Deployer:
             )
             problem = self.settle(unfinished, resumed=True)
             unfinished = Activation.read(root)
-        release = root / "releases" / head
         current = linked(root / "current")
         incomplete = unsettled(unfinished, problem)
+        try:
+            head = self.choose(head)
+        except Exception as failure:  # the release that runs is still looked after
+            if current and not unfinished and (problem := self.tend(current)):
+                incomplete = f"; {short(current.name)} could not be reinstalled: {problem}"
+            return "error", f"{reason(failure)}{incomplete}"
+        release = root / "releases" / head
         held, deferred = self.held(release), self.deferred(release).exists()
         if held or deferred:
             self.log("release", "deferred" if deferred else "held", release=head)
@@ -1653,7 +1671,7 @@ class Deployer:
         """Fetch the head, build it and qualify it, and stop there: no unit, link or record of this host
         changes, and nothing outside it. A later `deploy` of the same head activates what this built.
         The head's release id."""
-        head = self.fetch()
+        head = self.choose(self.fetch())
         release = self.spec.root / "releases" / head
         if not release.exists():
             self.build(release)

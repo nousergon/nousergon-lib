@@ -33,6 +33,8 @@ class Host:
         #: The readiness report exits 1, printing what is not ready.
         self.not_ready = False
         self.tree = "a" * 40
+        #: The version that the lock installs; empty: the one that the configuration names.
+        self.installs = ""
         self.calls: list[str] = []
         self.slept: list[float] = []
         self.unit_content = {
@@ -75,6 +77,8 @@ class Host:
             _ = self.write(self.root / "source/example")
         elif "rev-parse" in argv:
             return self.tree
+        elif "-c" in argv and "importlib.metadata" in argv[-2]:  # what the lock has installed
+            return self.installs or host_deploy.load(self.root / "source/example/config.yaml").release.version
         elif "venv" in argv:  # a host builds with `-m venv`, the check with uv
             (Path(argv[-1]) / "bin").mkdir(parents=True, exist_ok=True)
         elif argv[0] == "systemctl":
@@ -2004,12 +2008,62 @@ def test_a_host_takes_the_newest_release_of_the_last_period_and_never_goes_back_
     releases.now = releases.now.replace(hour=18)
     assert deploy_once(host, tmp_path) == "ok" and running_version(host) == "1.12"
     del releases.listed[0]
-    assert deploy_once(host, tmp_path) == "deploy.release: running_release_withdrawn" and running_version(host) == "1.12"
+    assert deploy_once(host, tmp_path) == "deploy.release: only_older_releases_than_the_running_one" and running_version(host) == "1.12"
     lock = hashlib.sha256(b"v1.9").hexdigest()
     host.block["release"], host.tree = {"version": "1.9", "lock_sha256": lock}, "b" * 40  # a person's way back
     assert deploy_once(host, tmp_path) == "ok" and running_version(host) == "1.9"
     host.block["release"], host.tree = {"versions": "1.*"}, "c" * 40
     assert deploy_once(host, tmp_path) == "ok" and running_version(host) == "1.11"
+
+
+def test_a_change_of_the_pattern_never_takes_the_host_to_an_older_version(
+    host: Host, releases: Releases, tmp_path: Path
+) -> None:
+    _ = releases.publish("2.0", 1)
+    _ = releases.publish("1.11", 2)
+    host.block["release"] = {"versions": "2.*"}
+    assert deploy_once(host, tmp_path) == "ok"
+    host.block["release"], host.tree = {"versions": "1.*"}, "b" * 40
+    assert deploy_once(host, tmp_path) == "deploy.release: only_older_releases_than_the_running_one"
+    assert running_version(host) == "2.0"
+
+
+def test_an_activation_that_was_cut_short_is_finished_while_github_names_no_release(
+    host: Host, releases: Releases, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ = releases.publish("1.1", 1)
+    assert deploy_once(host, tmp_path) == "ok"
+    _ = releases.publish("1.2", 2)
+
+    def cut_short(*_: object) -> float:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patched:
+        patched.setattr(host_release.Deployer, "prove", cut_short)
+        with pytest.raises(KeyboardInterrupt):
+            _ = deploy_once(host, tmp_path)
+    assert host_release.Activation.read(host.root) is not None
+    releases.listed.clear()
+    assert deploy_once(host, tmp_path) == "deploy.release: no_published_release"
+    assert host_release.Activation.read(host.root) is None and running_version(host) == "1.2"
+
+
+def test_a_lock_that_installs_another_version_is_not_published_as_the_newest(
+    host: Host, releases: Releases, tmp_path: Path
+) -> None:
+    _ = releases.publish("1.2", 1)
+    host.installs = "1.1"
+    assert "installs another version" in deploy_once(host, tmp_path) and not (host.root / "current").exists()
+
+
+def test_the_version_is_never_written_into_another_products_file(releases: Releases, host: Host, tmp_path: Path) -> None:
+    _ = releases.publish("1.1", 1)
+    other = host.write(tmp_path / "other")
+    before = other.read_text()
+    (tmp_path / "config.yaml").symlink_to(other)
+    with pytest.raises(host_release.Refused, match="symlink"):
+        _ = host_deploy.choose(tmp_path / "config.yaml", None, lambda: "read-token")
+    assert other.read_text() == before
 
 
 def test_a_failed_version_is_not_started_again_until_there_is_a_newer_one(

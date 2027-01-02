@@ -5,7 +5,8 @@ Its answer is as strict as a version and a checksum that a person wrote down:
 
 * only a release that GitHub holds fixed (``immutable``) is taken, so what was chosen can't be replaced afterwards;
 * the lock's checksum is the one that GitHub itself computed (``digest``). Whoever installs it compares the file with it;
-* an older release than the running one is never the answer. Going back is a person's decision.
+* an older release than the running one is never the answer, also when the running one was withdrawn or is of another
+  line of versions. Going back is a person's decision: name that version in the release line.
 
 :class:`Failed` says why there is no answer, with a fixed code. Nothing is guessed.
 """
@@ -118,9 +119,7 @@ def asset_of(release: Json, name: str) -> Json:
 def find(get: Get, template: str, package: str, lock_asset: str, *, pattern: str, before: datetime,
          running: str | None) -> Found:
     """The newest release published up to ``before``, or the running one if that is newer. ``running`` is the version
-    that is installed; one outside the pattern was fixed by hand and is left behind."""
-    if running is not None and not matches_version(running, pattern):
-        running = None
+    that is installed."""
 
     def in_time(releases: Mapping[str, Json]) -> list[str]:
         return [version for version, release in releases.items() if when(release.get("published_at")) <= before]
@@ -137,7 +136,7 @@ def find(get: Get, template: str, package: str, lock_asset: str, *, pattern: str
         raise Failed("no_release_before_this_period")
     version = max(possible, key=version_key)
     if running is not None and version_key(version) < version_key(running):
-        raise Failed("running_release_withdrawn")
+        raise Failed("only_older_releases_than_the_running_one")
     if releases[version].get("immutable") is not True:
         raise Failed("release_can_be_altered")
     digest = DIGEST.fullmatch(str(asset_of(releases[version], lock_asset).get("digest")))
