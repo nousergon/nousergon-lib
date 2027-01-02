@@ -487,6 +487,13 @@ def _issue_id(issue: Json, field: str) -> int:
     return value
 
 
+def _is_blocked_by(repo: Repository, number: int, blocking_id: int) -> bool:
+    try:
+        return any(row.get("id") == blocking_id for row in _pages(repo, f"issues/{number}/dependencies/blocked_by?per_page=100"))
+    except Stopped:
+        return False  # The caller's own error says more.
+
+
 def _contents_found(repo: Repository, path: str) -> bool:
     # The shared retry warning includes the URL, which can contain rejected issue text.
     endpoint = f"contents/{urllib.parse.quote(path)}"
@@ -524,7 +531,7 @@ def _check_files(repo: Repository, body: str, log: Log, *, local: bool) -> None:
             if line == "## Files":
                 heading = number
             continue
-        if re.match(r"#{1,2}(?:\s|$)", line):
+        if line == "---" or re.match(r"#{1,2}(?:\s|$)", line):
             break
         if not line:
             continue
@@ -751,7 +758,12 @@ def _write_issue(args: argparse.Namespace, log: Log) -> None:
         repo.call("POST", f"{path}/comments", {"body": body})
     elif args.command == "issue-blocked-by":
         blocking_id = _issue_id(_issue(related, args.by), "id")
-        repo.call("POST", f"{path}/dependencies/blocked_by", {"issue_id": blocking_id})
+        try:
+            repo.call("POST", f"{path}/dependencies/blocked_by", {"issue_id": blocking_id})
+        except Stopped as exc:
+            if exc.reason != "github_http_422" or not _is_blocked_by(repo, args.number, blocking_id):
+                raise
+            log.run["already"] = True
     else:
         creating = args.command == "issue-create"
         if creating:

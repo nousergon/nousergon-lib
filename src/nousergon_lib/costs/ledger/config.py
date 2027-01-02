@@ -144,10 +144,6 @@ class UsageSpec(_Model):
     backstop_night_key: Annotated[str, Field(pattern=r"^[^/\s].*\{night\}.*$")] | None = None
     #: Each meter's newer reading replaces that model's backstop copy, or is the model's only reading.
     live_meters: list[LiveMeterSpec] = []
-    #: The plan meter's newer reading of one model; a one-entry form of ``live_meters``.
-    live_meter_key: Key | None = None
-    #: The model the live meter reads; required with ``live_meter_key``.
-    live_meter_model: str | None = None
     labels: dict[str, str]
     #: Hours from a weekly reset to the backstop, and the backstop's share.
     pace_hours: Annotated[float, Field(gt=0, le=168)]
@@ -169,9 +165,7 @@ class UsageSpec(_Model):
     def _live_names_its_model(self) -> Self:
         if (self.backstop_key is None) != (self.backstop_night_key is None):
             raise ValueError("backstop_key and backstop_night_key go together")
-        if (self.live_meter_key is None) != (self.live_meter_model is None):
-            raise ValueError("live_meter_key and live_meter_model go together")
-        for meter in self.meters:
+        for meter in self.live_meters:
             if meter.model not in self.labels:
                 raise ValueError(f"a live meter names a model that labels does not: {meter.model}")
         return self
@@ -183,16 +177,6 @@ class UsageSpec(_Model):
         if any(not 0 < pct < self.cap_pct for pct in self.free_pct.values()):
             raise ValueError("free_pct must be above 0 and below cap_pct")
         return self
-
-    @property
-    def meters(self) -> list[LiveMeterSpec]:
-        """Every meter to read: the legacy pair first, then the list."""
-        legacy = (
-            [LiveMeterSpec(key=self.live_meter_key, model=self.live_meter_model)]
-            if self.live_meter_key is not None and self.live_meter_model is not None
-            else []
-        )
-        return [*legacy, *self.live_meters]
 
 
 class ReviewSpec(_Model):
