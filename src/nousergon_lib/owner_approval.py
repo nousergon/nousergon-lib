@@ -11,7 +11,7 @@ App looks up each new review of the owner there, and says on the pull request wh
 1. writes once whether the approval counts. It counts only when the log names no key and a browser sent it. GitHub's
    phone app signs in with a key like the command line, so it doesn't count;
 2. runs the ``principles`` check again if that has started before, and
-3. asks the function that merges to merge exactly this commit. That one applies every rule of its own, so it may refuse
+3. asks the function that merges to merge exactly this commit, unless the owner asked for changes since. That one applies every rule of its own, so it may refuse
    until the checks are green, and is asked again at the next pass.
 
 It takes nothing from who calls it, so a caller can't make an approval count. A program that works in the owner's own
@@ -21,8 +21,8 @@ Settings: ``AGENT_PR_CONFIG`` (the App, with its ``review`` mode), ``AGENT_PR_AP
 login) and ``AGENT_PR_MERGER`` (the function that merges). The App needs the organization permission Administration
 (read) for the log, which only GitHub Enterprise Cloud has.
 
-What needs someone to act (the log or a pull request refuses the App, a setting is missing) fails the call, so that the
-function's error alarm sees it. A fault on GitHub's side is logged, and the next pass tries again.
+A pass that couldn't do all of this fails the call, with fixed reason codes, and the next one tries again. So let the
+error alarm wait for several failures in a row: one is a hiccup of GitHub's.
 """
 
 from __future__ import annotations
@@ -38,11 +38,10 @@ from typing import Protocol, cast
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from nousergon_lib import github_app
 from nousergon_lib.agent_pr import Json, Log, Repository, next_page, run_check_again
-from nousergon_lib.github_app import CredentialConfig, CredentialError, CredentialRefused, mode_token
+from nousergon_lib.github_app import CredentialConfig, CredentialError, mode_token, organization_token
 from nousergon_lib.issue_rules import Stopped
-from nousergon_lib.redline.approval import Pull, Review, comments_of, counts, said_by
+from nousergon_lib.redline.approval import Pull, Review, comments_of, counts, owner_approved, said_by
 
 #: How long a pass looks back: a function that stood still this long has raised its alarm.
 WINDOW = timedelta(hours=2)
@@ -90,10 +89,14 @@ class _Lambda(Protocol):
 def ask_to_merge(function: str, request: Json) -> None:
     """Without waiting for the answer, which is in that function's log."""
     import boto3  # pyright: ignore[reportMissingTypeStubs]
+    from botocore.exceptions import BotoCoreError, ClientError  # pyright: ignore[reportMissingTypeStubs]
 
-    client = cast(_Lambda, boto3.client("lambda"))  # pyright: ignore[reportUnknownMemberType]
     said_by_whom = base64.b64encode(json.dumps({"custom": {"asked_by": "owner-approval"}}).encode()).decode()
-    client.invoke(FunctionName=function, InvocationType="Event", Payload=json.dumps(request).encode(), ClientContext=said_by_whom)
+    try:
+        client = cast(_Lambda, boto3.client("lambda"))  # pyright: ignore[reportUnknownMemberType]
+        client.invoke(FunctionName=function, InvocationType="Event", Payload=json.dumps(request).encode(), ClientContext=said_by_whom)
+    except (BotoCoreError, ClientError) as exc:
+        raise Stopped("failed", f"merger_{type(exc).__name__}") from None
 
 
 def _one(entry: Entry, config: CredentialConfig, approver: str, app: str, merger: str, log: Log) -> None:
@@ -113,13 +116,14 @@ def _one(entry: Entry, config: CredentialConfig, approver: str, app: str, merger
         f"Approval {review.id} doesn't count.",
         "GitHub's log says that it was sent with a key: by a program, by the command line or by GitHub's phone app. "
         "To approve, open this page in a browser.")
-    when = said_by(comments_of(partial(repo.call, "GET"), repo.full_name, number), app).get(line)
+    get = partial(repo.call, "GET")
+    when = said_by(comments_of(get, repo.full_name, number), app).get(line)
     if when is None:
         said = cast(Json, repo.call("POST", path, {"body": f"{line}\n\n{why}"})[0])
         when = str(said.get("created_at"))
         log.step("say", repo=name, pull=number, head=head, review=review.id, counts=entry.by_hand(),
                  key=entry.programmatic_access_type)
-    if not entry.by_hand():
+    if not entry.by_hand() or not owner_approved(get, repo.full_name, number, head, approver, [app]):
         return
     if (again := run_check_again(repo, head, passed=True, since=when, wait=0)) == "started":
         log.step("check", repo=name, pull=number, head=head, run=again)
@@ -128,40 +132,35 @@ def _one(entry: Entry, config: CredentialConfig, approver: str, app: str, merger
 
 
 def confirm(now: datetime | None = None) -> Json:
-    """One pass. Returns its last log line; raises when someone must act."""
+    """One pass. Returns its last log line; raises when it couldn't do all of its work."""
     config = CredentialConfig.load(os.environ["AGENT_PR_CONFIG"])
     approver, app, merger = (os.environ[name] for name in ("AGENT_PR_APPROVER", "AGENT_PR_BOT", "AGENT_PR_MERGER"))
     log = Log(command="approvals")
-    act: list[str] = []
-    done = 0
+    faults: set[str] = set()
+    seen = 0
 
     def stopped(outcome: str, reason: str, **where: object) -> None:
         log.step("stopped", outcome=outcome, reason=reason, **where)
-        if outcome == "failed" and reason.startswith("github_http_4"):
-            act.append(reason)
+        if outcome != "refused" and reason != "check_still_running":  # that one is asked again at the next pass
+            faults.add(reason)
 
     try:
-        token = github_app.installation_token(ssm_prefix=config.ssm_prefix, region=config.region,
-                                              permissions={"organization_administration": "read"})
+        token = organization_token(config, "organization_administration")
         for entry in entries(Repository(config.owner, "", token), approver, (now or datetime.now(timezone.utc)) - WINDOW):
+            seen += 1
             where = {"repo": entry.repo, "review": entry.review_id}
             try:
                 _one(entry, config, approver, app, merger, log)
-            except CredentialRefused as exc:  # a repository that the App doesn't review
-                stopped("refused", exc.reason, **where)
-            except Stopped as exc:
+            except (CredentialError, Stopped) as exc:  # refused: for one, a repository that the App doesn't review
                 stopped(exc.outcome, exc.reason, **where)
-            done += 1
-    except Stopped as exc:
+            except ValidationError:
+                stopped("failed", "github_answer_malformed", **where)
+    except (CredentialError, Stopped) as exc:
         stopped(exc.outcome, exc.reason)
-    except CredentialError as exc:
-        if exc.reason != "mint" or (exc.status is not None and exc.status < 500):
-            raise
-        stopped("failed", exc.reason)
-    except ValidationError:
-        raise RuntimeError("github_answer_malformed") from None  # its text would quote the answer
-    if act:
-        raise RuntimeError(", ".join(sorted(set(act))))
-    last: Json = {**log.run, "step": "approvals", "outcome": "ok", "seen": done}
+    except ValidationError:  # its text would quote the answer
+        stopped("failed", "github_answer_malformed")
+    if faults:
+        raise RuntimeError(", ".join(sorted(faults)))
+    last: Json = {**log.run, "step": "approvals", "outcome": "ok", "seen": seen}
     print(json.dumps(last), flush=True)
     return last

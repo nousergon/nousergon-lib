@@ -45,6 +45,7 @@ class GitHub:
         self.pull: dict[str, Any] = {"number": 7, "state": "open", "labels": [], "body": None,
                                      "base": {"ref": "main", "sha": "b" * 40}, "head": {"ref": "x", "sha": HEAD}}
         self.review = {"id": 5, "user": {"login": "owner"}, "state": "APPROVED", "commit_id": HEAD}
+        self.later: list[dict[str, object]] = []
         self.comments: list[dict[str, object]] = []
         self.run = {"id": 9, "path": agent_pr.HOLDS, "status": "completed", "conclusion": "failure", "run_started_at": "T0"}
         self.writes: list[tuple[str, str, object]] = []
@@ -72,6 +73,8 @@ class GitHub:
         assert token == "app-token"
         if "/actions/runs?" in path:
             return {"workflow_runs": [self.run]}, ""
+        if path.startswith(f"{PULL}/reviews?"):
+            return [self.review, *self.later], ""
         return {PULL: self.pull, f"{PULL}/reviews/5": self.review}.get(path, self.comments), ""
 
 
@@ -140,19 +143,36 @@ def test_an_approval_before_midnight_or_on_the_second_page_is_missed(github):
     assert "2027-12-31" in github.phrases[0]
 
 
-@pytest.mark.parametrize(("fault", "alarms"), [
-    (("audit-log", 403), True), ((COMMENTS, 403), True), (("audit-log", 502), False), ((PULL, 502), False),
-])
-def test_only_what_someone_must_repair_raises_the_alarm(github, capsys, fault, alarms):
-    github.fault = fault
-    if alarms:
-        with pytest.raises(RuntimeError, match=f"^github_http_{fault[1]}$"):
-            owner_approval.confirm(NOW)
-    else:
+@pytest.mark.parametrize(("where", "status"), [("audit-log", 403), (COMMENTS, 403), ("audit-log", 502), (PULL, 502)])
+def test_a_pass_that_could_not_do_its_work_ends_well_or_quotes_the_answer(github, capsys, where, status):
+    github.fault = (where, status)
+    with pytest.raises(RuntimeError, match=f"^github_http_{status}$"):
         owner_approval.confirm(NOW)
     assert github.merges == []
-    out = capsys.readouterr().out
-    assert f"github_http_{fault[1]}" in out and "secret text" not in out
+    assert "secret text" not in capsys.readouterr().out
+
+
+def test_a_key_that_mints_no_token_looks_like_no_approvals_or_shows_in_the_log(github, monkeypatch, capsys):
+    def mint(**_: object) -> str:
+        raise github_app.GitHubAppTokenError("secret text", reason="mint")
+
+    monkeypatch.setattr(github_app, "installation_token", mint)
+    with pytest.raises(RuntimeError, match="^mint$") as raised:
+        owner_approval.confirm(NOW)
+    assert "secret text" not in capsys.readouterr().out + str(raised.getrepr(chain=True).reprcrash)
+
+
+def test_a_check_that_still_runs_raises_the_alarm(github):
+    github.run["status"] = "in_progress"
+    owner_approval.confirm(NOW)
+    assert github.merges == []
+
+
+def test_an_approval_that_the_owner_took_back_is_merged(github):
+    github.run["conclusion"] = "success"
+    github.later = [{**github.review, "id": 6, "state": "CHANGES_REQUESTED"}]
+    owner_approval.confirm(NOW)
+    assert github.merges == []
 
 
 def test_a_log_without_the_reviews_number_passes_for_an_empty_one(github):
