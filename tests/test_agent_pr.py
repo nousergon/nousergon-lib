@@ -357,6 +357,13 @@ def test_what_is_taken_back_while_the_merge_is_prepared_still_counts(case, monke
     assert case.github.writes == []
 
 
+def test_a_small_change_that_the_owner_sent_back_is_merged(case):
+    case.github.comments = [_approval(case)]
+    case.github.reviews = [{"user": _user("owner"), "state": "CHANGES_REQUESTED", "commit_id": case.head, "submitted_at": "T2"}]
+    assert case.run("merge")["reason"] == "owner_asked_for_changes"
+    assert case.github.writes == []
+
+
 def test_a_red_line_that_the_owner_approved_is_refused(case, monkeypatch):
     _red_line_with_its_review(case, monkeypatch)
     case.github.comments = [_approval(case)]

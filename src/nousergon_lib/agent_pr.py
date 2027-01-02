@@ -36,9 +36,9 @@ not passed this commit. Right before it merges it reads again what it judged peo
 a rerun judges it anew. It never approves, and never asks GitHub to bypass a rule.
 
 A change on a red line, or one whose own ``Merge:`` line leaves it to a person, also needs the approval of the login in
-``AGENT_PR_APPROVER``, by the rule of :mod:`~nousergon_lib.redline.approval`: the comment ``approve SHA`` for exactly this
-commit. It opens no change that the classifier couldn't read. An approving review doesn't count, because GitHub doesn't
-say of a review whether an App wrote it with the person's login. Its independent review must come from an App in ``AGENT_PR_REVIEWERS``. Without ``AGENT_PR_APPROVER`` every
+``AGENT_PR_APPROVER``, by the rule of :mod:`~nousergon_lib.redline.approval`: for exactly this commit, the
+comment ``approve SHA``, or an approving review that an App in ``AGENT_PR_REVIEWERS`` says counts. Their request for
+changes at this commit holds every change until they approve it. It opens no change that the classifier couldn't read. Its independent review must come from an App in ``AGENT_PR_REVIEWERS``. Without ``AGENT_PR_APPROVER`` every
 red line is refused.
 
 A pull request with :data:`ASK_LABEL` needs the same approval. Only the approver or the App's own login
@@ -84,7 +84,7 @@ from nousergon_lib.merge_policy import Family, complexity_at, may_judge, review_
 from nousergon_lib.merge_queue import active_merge_queue, required_contexts
 from nousergon_lib.principles_review import git_command
 from nousergon_lib.redline import classify_change, declared, lines_of, policy_at
-from nousergon_lib.redline.approval import VOTES, Comment, Review, comments_of, reviews_of, said_yes
+from nousergon_lib.redline.approval import VOTES, Comment, Review, comments_of, owner_says, reviews_of
 
 COMPONENT = "agent-pr"
 BASE = "main"
@@ -257,7 +257,7 @@ def open_pull(repo: Repository, *, head: str, title: str, body: str, draft: bool
 # ── merge ────────────────────────────────────────────────────────────────────
 
 
-def _next(link: str) -> str:
+def next_page(link: str) -> str:
     following = re.search(r'<([^>]+)>; rel="next"', link)
     return following[1] if following else ""
 
@@ -267,7 +267,7 @@ def _pages(repo: Repository, path: str, field: str | None = None) -> Iterable[Js
     while path:
         page, link = repo.call("GET", path)
         yield from _rows(_obj(page).get(field) if field else page)
-        path = _next(link)
+        path = next_page(link)
 
 
 def _label_name(row: Json) -> str:
@@ -431,16 +431,19 @@ def review_refusal(pull: Json, *, repo: Repository, head: str, reviewer: Family,
     return None if all(reviewer in reviewers(writer) for writer in writers) else "reviewer_is_of_the_writers_family"
 
 
-def run_check_again(repo: Repository, head: str, *, passed: bool) -> str:
+def run_check_again(repo: Repository, head: str, *, passed: bool, since: str | None = None,
+                    wait: float = MERGE_WAIT_SECONDS) -> str:
     """Start the check of this commit again, once it has ended, unless its result is the verdict's: it may have read the
-    reviews too early, or have been green for a review that has failed since."""
-    deadline = time.monotonic() + MERGE_WAIT_SECONDS
+    reviews too early, or have been green for a review that has failed since. A run that started after ``since`` has read everything."""
+    deadline = time.monotonic() + wait
     while True:
         runs = [run for run in _pages(repo, f"actions/runs?head_sha={head}&event=pull_request&per_page=100", "workflow_runs")
                 if run.get("path") == HOLDS]
         if not runs:
             return "no_check"
         newest = max(runs, key=lambda run: cast(int, run["id"]))
+        if since is not None and str(newest.get("run_started_at")) > since:
+            return "already"
         if newest.get("status") == "completed":
             break
         if time.monotonic() > deadline:
@@ -465,7 +468,7 @@ def _check_labels(repo: Repository, labels: Sequence[str]) -> None:
     while missing and path:
         page, link = repo.call("GET", path)
         missing.difference_update(row.get("name") for row in _rows(page))
-        path = _next(link)
+        path = next_page(link)
     if missing:
         raise Stopped("refused", "unknown_label")
 
@@ -879,9 +882,12 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
     approver = os.environ.get("AGENT_PR_APPROVER", "")
 
     people = _people(repo, pull)
-    approved = bool(approver) and said_yes(people.comments, head, approver)
+    apps = os.environ.get("AGENT_PR_REVIEWERS", "").split()
+    said = owner_says(people.comments, people.reviews, head, approver, apps) if approver else None
+    if said == "no":
+        raise Stopped("refused", "owner_asked_for_changes")
     labels = [_label_name(row) for row in _rows(pull.get("labels"))]
-    if (ASK_LABEL in labels or _operator_hold(people.events, approver)) and not approved:
+    if (ASK_LABEL in labels or _operator_hold(people.events, approver)) and said != "yes":
         raise Stopped("refused", "person_merges")
     complexity = complexity_at(pull, repo.repo)
     log.step("pull", complexity=complexity)
@@ -896,16 +902,15 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
         lines, read = red_lines(repo, head=head, body=str(pull.get("body") or ""))
     except Exception as exc:  # noqa: BLE001 -- whatever stops the classifier, an unclassified change is held
         raise Stopped("refused", "red_line_unclassifiable", error=type(exc).__name__) from None
-    if lines and not (read and approved):
+    if lines and not (read and said == "yes"):
         _ask_operator(repo, args.pull, log)
         raise Stopped("refused", "red_line_needs_a_person", red_lines=lines)
     log.step("red-line", red_lines=lines, approver=approver if lines else None)
     if review_required(complexity, red_line=bool(lines)):
-        apps = os.environ.get("AGENT_PR_REVIEWERS", "").split()
         # On a red line a person's PASS is not the independent review; their FAIL still holds the change.
-        said = [(who, text) for who, text in _verdicts(people, apps)
-                if not lines or who in apps or not text.startswith("PASS")]
-        if not reviewed_at(head, said, lambda who: who in apps or may_judge(repo.repo, who)):
+        verdicts = [(who, text) for who, text in _verdicts(people, apps)
+                    if not lines or who in apps or not text.startswith("PASS")]
+        if not reviewed_at(head, verdicts, lambda who: who in apps or may_judge(repo.repo, who)):
             raise Stopped("refused", "review_missing", complexity=complexity)
         log.step("review")
     queue = active_merge_queue(repo.full_name, api=repo.get) is not None
