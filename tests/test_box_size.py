@@ -1,6 +1,7 @@
 """Failures the box-size monitor must surface without exposing response text."""
 
 import json
+import os
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -239,3 +240,47 @@ def test_a_refused_call_preserves_other_figures_and_hides_error_text(readings, c
     memory = measure_memory(readings, error=error)
     assert (memory.state, memory.value, memory.detail) == ("unknown", None, "ClientError")
     assert "private response" not in capsys.readouterr().out
+
+
+def folders_config(tmp_path, min_gib=1.0):
+    folders = box_size.Folders(sizes_file=tmp_path / "du.tsv", state_file=tmp_path / "state.json", min_gib=min_gib)
+    return config().model_copy(update={"folders": folders})
+
+
+def folders_on(cfg, now, sizes, stored):
+    cfg.folders.sizes_file.write_text("".join(f"{int(gib * box_size.GIB)}\t{path}\n" for path, gib in sizes.items()))
+    with (patch.object(box_size, "live_type", return_value="example1.small"),
+          patch.object(box_size, "store_rows", side_effect=lambda *a, **k: stored.append((a, k)))):
+        return box_size.measure(cfg, now, "example-run")[-1]
+
+
+def test_the_folder_that_fills_the_disk_is_named_with_its_growth_since_the_day_before(tmp_path):
+    cfg, stored = folders_config(tmp_path), []
+    first = folders_on(cfg, datetime.now(timezone.utc) - timedelta(days=1) + timedelta(minutes=1),
+                       {"/var": 10, "/opt": 5, "/srv": 0.1}, stored)
+    assert (first.key, first.state, first.value) == ("folders", "ok", None)
+    assert "changes from tomorrow" in first.detail
+    assert [row["folder"] for row in stored[0][0][1]] == ["/var", "/opt"]
+    assert stored[0][1]["name"] == "folders"
+    now = datetime.now(timezone.utc)
+    second = folders_on(cfg, now, {"/var": 12, "/opt": 5.5, "/new": 2}, stored)
+    rows = stored[1][0][1]
+    assert [(row["folder"], row["change_gib"]) for row in rows] == [("/var", 2.0), ("/new", 2.0), ("/opt", 0.5)]
+    assert second.value == 2.0 and "/var +2.0 GiB" in second.detail
+    again = folders_on(cfg, now, {"/var": 13, "/opt": 5.5}, stored)
+    assert [(row["folder"], row["change_gib"]) for row in stored[2][0][1]][0] == ("/var", 3.0)
+    assert again.value == 3.0
+
+
+def test_stale_or_unreadable_folder_sizes_are_unknown_and_publish_nothing(tmp_path):
+    cfg, stored = folders_config(tmp_path), []
+    cfg.folders.sizes_file.write_text(f"{box_size.GIB * 2}\t/private/path\n")
+    old = datetime.now(timezone.utc).timestamp() - 7200
+    os.utime(cfg.folders.sizes_file, (old, old))
+    with (patch.object(box_size, "live_type", return_value="example1.small"),
+          patch.object(box_size, "store_rows", side_effect=lambda *a, **k: stored.append(a))):
+        measured = box_size.measure(cfg, datetime.now(timezone.utc), "example-run")[-1]
+        assert (measured.state, measured.detail) == ("unknown", "ValueError")
+        cfg.folders.sizes_file.write_text("not a size line /private/path\n")
+        assert box_size.measure(cfg, datetime.now(timezone.utc), "example-run")[-1].state == "unknown"
+    assert stored == [] and not cfg.folders.state_file.exists()

@@ -5,7 +5,8 @@ Run with ``--config FILE [--publish]``. AWS IMDSv2 supplies the live type;
 timer owns scheduling and alarms. ``disk_used_percent`` records one
 figure a day, so that a page can show when the disk fills; the host's own disk
 alarm judges it. When configured, compare a smaller machine's usable memory
-with peak use over the last 14 full UTC days.
+with peak use over the last 14 full UTC days. With ``folders``, record each large folder's size and its change
+since the day before in ``ops/checks/<check id>/folders.json``, so the record says what fills the disk.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ import sys
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal, Self, cast
 from uuid import uuid4
 
 import boto3  # pyright: ignore[reportMissingTypeStubs] - untyped SDK
@@ -29,7 +30,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 
 from nousergon_lib.check_settings import CheckSettings
 from nousergon_lib.config_refusal import config_refusal
-from nousergon_lib.run_check import Measurement, run_check
+from nousergon_lib.run_check import Measurement, run_check, store_rows
 from nousergon_lib.step_log import step_log
 from nousergon_lib.yaml_strict import safe_load_unique
 
@@ -37,6 +38,10 @@ TYPE_PATTERN = r"^[a-z][a-z0-9-]*\.[a-z0-9]+$"
 IMDS = "http://169.254.169.254/latest"
 EXPECTED = ("type", "review", "disk_used_percent")
 MEMORY_KEY = "memory_peak_gib"
+FOLDERS_KEY = "folders"
+GIB = 1024**3
+#: At most this many folders are published, the fastest growing first.
+FOLDER_ROWS = 40
 DAYS = 14
 MAX_AGE = timedelta(hours=1)
 
@@ -58,6 +63,20 @@ class Smaller(BaseModel):
         return self
 
 
+class Folders(BaseModel):
+    """Where the sizes of the folders come from, and which are large enough to publish."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True, allow_inf_nan=False)
+
+    #: `du -x -B1` output, one "bytes<TAB>path" line per folder, written just before the run by a step that may read
+    #: every folder. This process only reads the sizes, never the folders.
+    sizes_file: Path
+    #: The last day's sizes, kept between runs, so that each size has its change since the day before.
+    state_file: Path
+    #: A folder smaller than this on both days is left out.
+    min_gib: Annotated[float, Field(ge=0)] = 0.25
+
+
 class BoxSizeConfig(CheckSettings):
     """One recorded size and the date by which it must be reviewed."""
 
@@ -68,6 +87,7 @@ class BoxSizeConfig(CheckSettings):
     next_review: date
     reason: Annotated[str, Field(pattern=r"\S")]
     smaller: Smaller | None = None
+    folders: Folders | None = None
 
 
 def _metadata(field: str, pattern: str) -> str:
@@ -145,7 +165,65 @@ def _memory(smaller: Smaller, now: datetime) -> Measurement:
                        observed_at=now, max_age=MAX_AGE, final_at=now)
 
 
-def measure(config: BoxSizeConfig, now: datetime, run_id: str) -> list[Measurement]:
+class _Day(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    day: date
+    bytes: dict[str, Annotated[int, Field(ge=0)]]
+
+
+class _State(_Day):
+    before: _Day | None = None
+
+
+def _sizes(path: Path, now: datetime) -> dict[str, int]:
+    age = now - datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+    if age > MAX_AGE:
+        raise ValueError("stale sizes file")
+    sizes: dict[str, int] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        found = re.fullmatch(r"(\d+)\t(/[^\t]*)", line)
+        if found is None:
+            raise ValueError("unreadable sizes line")
+        sizes[found[2]] = int(found[1])
+    if not sizes:
+        raise ValueError("empty sizes file")
+    return sizes
+
+
+def _folders(config: BoxSizeConfig, folders: Folders, now: datetime, publish: bool) -> Measurement:
+    """Publish the large folders with their change since the last earlier day, then keep today's sizes."""
+    today = now.astimezone(timezone.utc).date()
+    sizes = _sizes(folders.sizes_file, now)
+    state = (_State.model_validate_json(folders.state_file.read_text(encoding="utf-8"))
+             if folders.state_file.exists() else None)
+    before: _Day | None = None
+    if state is not None:
+        before = _Day(day=state.day, bytes=state.bytes) if state.day < today else state.before
+    old = before.bytes if before is not None else {}
+    least = folders.min_gib * GIB
+    rows: list[dict[str, object]] = []
+    for folder in sorted(sizes.keys() | old.keys()):
+        size, was = sizes.get(folder, 0), old.get(folder, 0)
+        if max(size, was) >= least:
+            rows.append({"folder": folder, "gib": round(size / GIB, 2),
+                         "change_gib": round((size - was) / GIB, 2) if before is not None else None,
+                         "since": before.day.isoformat() if before is not None else None})
+    rows.sort(key=lambda row: (-float(cast(float, row["change_gib"] or 0)), -float(cast(float, row["gib"])), str(row["folder"])))
+    rows = rows[:FOLDER_ROWS]
+    store_rows(config.check_id, rows, bucket=config.checks_bucket, now=now, publish=publish, name=FOLDERS_KEY)
+    folders.state_file.write_text(_State(day=today, bytes=sizes, before=before).model_dump_json(), encoding="utf-8")
+    if before is None:
+        return Measurement(key=FOLDERS_KEY, state="ok", detail=f"{len(rows)} large folders recorded; changes from tomorrow",
+                           observed_at=now, max_age=MAX_AGE, final_at=now)
+    grown = [row for row in rows if float(cast(float, row["change_gib"] or 0)) > 0][:3]
+    named = ", ".join(f"{row['folder']} +{row['change_gib']} GiB" for row in grown) or "none"
+    largest = float(cast(float, grown[0]["change_gib"])) if grown else 0.0
+    return Measurement(key=FOLDERS_KEY, state="ok", detail=f"grew most since {before.day}: {named}", value=largest,
+                       observed_at=now, max_age=MAX_AGE, final_at=now)
+
+
+def measure(config: BoxSizeConfig, now: datetime, run_id: str, publish: bool = False) -> list[Measurement]:
     """Retain the other results even if IMDS or CloudWatch fails."""
     state: Literal["ok", "attention", "unknown"]
     try:
@@ -180,6 +258,14 @@ def measure(config: BoxSizeConfig, now: datetime, run_id: str) -> list[Measureme
                                  observed_at=now, max_age=MAX_AGE, final_at=now)
         step_log(config.check_id, memory.key, run_id, state=memory.state, detail=memory.detail)
         results.append(memory)
+    if config.folders is not None:
+        try:
+            folders = _folders(config, config.folders, now, publish)
+        except Exception as exc:  # noqa: BLE001 - never publish a path or error text from a refused file
+            folders = Measurement(key=FOLDERS_KEY, state="unknown", detail=type(exc).__name__,
+                                  observed_at=now, max_age=MAX_AGE, final_at=now)
+        step_log(config.check_id, folders.key, run_id, state=folders.state, detail=folders.detail)
+        results.append(folders)
     return results
 
 
@@ -197,8 +283,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     step_log(config.check_id, "config", run_id, status="ok")
     now = datetime.now(timezone.utc)
     code = run_check(
-        config.check_id, lambda: measure(config, now, run_id), label="Box size",
-        expected=EXPECTED if config.smaller is None else (*EXPECTED, MEMORY_KEY),
+        config.check_id, lambda: measure(config, now, run_id, args.publish), label="Box size",
+        expected=(*EXPECTED, *((MEMORY_KEY,) if config.smaller else ()), *((FOLDERS_KEY,) if config.folders else ())),
         bucket=config.checks_bucket, cadence_minutes=config.cadence_minutes,
         grace_minutes=config.grace_minutes, publish=args.publish,
     )
