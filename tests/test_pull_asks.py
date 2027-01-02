@@ -138,7 +138,7 @@ def test_the_owner_gets_a_button_that_github_refuses(github: Replies) -> None:
     assert published("rows")["rows"] == [
         {"kind": "merge", "item": "widgets#1", "url": f"{URL}/pull/1", "title": "Change", "say": SAY, "holds": None, "link": None,
          "why": "This helps.\n\nMore.", "step": "command", "command": command, "since": SINCE,
-         "starts": None, "done": None}]
+         "starts": None, "done": None, "agent": False, "back": None}]
     assert published("latest")["findings"] == []
 
 
@@ -265,7 +265,66 @@ def put_asks(now: datetime, rows: list[Replies], source: str = "issues") -> None
 
 def add_issue(replies: Replies, number: int, body: str | None = f"Your step: {DECIDE}", *, created: str = SINCE) -> None:
     replies[f"{REPO}/issues/{number}"] = {
-        "body": body, "created_at": created}
+        "body": body, "created_at": created, "labels": [{"name": "gate:operator"}]}
+
+
+def fail_step(github: Replies, number: int, at: datetime) -> None:
+    path = f"{REPO}/issues/{number}"
+    label = {"name": "step-failed"}
+    github[PULL if number == 1 else path]["labels"].append(label)
+    github.setdefault(f"{path}/events", []).append({"event": "labeled", "label": label, "created_at": at.isoformat()})
+
+
+def test_a_failed_step_returns_to_the_owner_before_repair_or_without_the_explanation(github: Replies) -> None:
+    now = datetime.now(UTC)
+    repair = "The script used the wrong sign-in."
+    add_issue(github, 7, f"Your step: Make the new key.\r\nRepaired: {repair}\nYour command: bash keys.sh")
+    put_asks(now, [ASK])
+    fail_step(github, 7, now)
+    assert pull_asks.main(WITH_ASKS) == 0
+    row = published("rows")["rows"][-1]
+    assert (row["agent"], row["back"], row["say"], row["command"]) == (True, None, "Make the new key.", "bash keys.sh")
+    github[f"{REPO}/issues/7"]["labels"].pop()
+    assert pull_asks.main(WITH_ASKS) == 0
+    assert published("rows")["rows"][-1] == {**row, "agent": False, "back": repair}
+
+
+@pytest.mark.parametrize(("hours", "state"), [(23, "ok"), (24, "ok"), (25, "attention")])
+def test_a_failed_step_is_charged_to_the_owner_or_waits_unseen(github: Replies, hours: int, state: str) -> None:
+    now = datetime.now(UTC)
+    add_issue(github, 7, None)
+    put_asks(now, [ASK])
+    fail_step(github, 7, now - timedelta(hours=hours))
+    result, = pull_asks.measure("acme", "ask:merge", "reviewer", BUCKET, "pull-asks", True, now, "issues")
+    assert result.state == state
+    assert "0 asks, 0 later, 1 ready, 1 with an agent" in result.detail
+    assert "without a sentence" not in result.detail
+    assert ("widgets#7" in result.detail) is (state == "attention")
+
+
+def test_a_relabelled_merge_loses_its_command_or_keeps_the_old_alarm(github: Replies) -> None:
+    now = datetime.now(UTC)
+    fail_step(github, 1, now - timedelta(days=2))
+    events = github[f"{REPO}/issues/1/events"]
+    events.append({**events[-1], "event": "unlabeled", "created_at": (now - timedelta(hours=2)).isoformat()})
+    events.append({**events[-1], "event": "labeled", "created_at": (now - timedelta(hours=1)).isoformat()})
+    assert pull_asks.main(ARGS) == 0
+    row, = published("rows")["rows"]
+    assert row["agent"] and row["since"] == SINCE
+    assert "0 ready, 1 with an agent" in published("latest")["summary"]
+    assert row["command"] == f"gh pr merge 1 --repo acme/widgets --match-head-commit {SHA}"
+
+
+def test_an_unreadable_failure_event_overwrites_the_last_list(github: Replies) -> None:
+    now = datetime.now(UTC)
+    add_issue(github, 7)
+    put_asks(now, [ASK])
+    assert pull_asks.main(WITH_ASKS) == 0
+    before = published("rows")
+    fail_step(github, 7, now)
+    del github[f"{REPO}/issues/7/events"]
+    assert pull_asks.main(WITH_ASKS) == 1
+    assert published("rows") == before
 
 
 @pytest.mark.parametrize("source", [None, "issues"])
@@ -314,7 +373,7 @@ def test_an_ask_of_a_later_day_is_lost_or_looks_due(github: Replies) -> None:
     assert begins == datetime(tomorrow.year, tomorrow.month, tomorrow.day, tzinfo=ZoneInfo("America/Los_Angeles"))
     assert [row] == [
         {"kind": "ask", "item": "widgets#7", "url": f"{URL}/issues/7", "title": "Decide", "say": DECIDE, "holds": None, "link": None,
-         "why": "", "step": "open", "command": None, "since": "2026-01-02T00:00:00+00:00", "starts": None, "done": None}]
+         "why": "", "step": "open", "command": None, "since": "2026-01-02T00:00:00+00:00", "starts": None, "done": None, "agent": False, "back": None}]
     assert "1 asks, 1 later, 0 ready" in published("latest")["summary"]
 
 
@@ -405,6 +464,7 @@ def finish(replies: Replies, number: int, hours: float, kind: str = "issues", **
 
 def test_a_finished_step_vanishes_or_still_asks_for_something(github: Replies) -> None:
     add_issue(github, 7, f"Your step: {DECIDE}\nHolds up: The report stays out.\nYour command: bash keys.sh")
+    fail_step(github, 7, datetime.now(UTC))
     put_asks(datetime.now(UTC), [{**ASK, "due": "2999-01-01"}])
     assert pull_asks.main(WITH_ASKS) == 0
     github["/search/issues"] = []
@@ -413,6 +473,7 @@ def test_a_finished_step_vanishes_or_still_asks_for_something(github: Replies) -
     for _ in range(2):  # the second run has the finished rows from the first, without another look at GitHub
         assert pull_asks.main(WITH_ASKS) == 0
         ask, merge = published("rows")["rows"]
+        assert ask["agent"] is False
         assert (ask["item"], ask["done"], ask["command"], ask["holds"], ask["starts"]) == (
             "widgets#7", closed, "bash keys.sh", None, None)
         assert (merge["item"], merge["done"], merge["command"], merge["say"]) == ("widgets#1", merged, None, SAY)
@@ -561,6 +622,8 @@ def test_an_ask_that_the_token_cannot_open_stops_the_whole_list(github: Replies)
     put_asks(datetime.now(UTC), [ASK])
     assert pull_asks.main(WITH_ASKS) == 3
     assert [(row["item"], row["say"]) for row in published("rows")["rows"]] == [("widgets#1", SAY), ("widgets#7", None)]
+    row = published("rows")["rows"][-1]
+    assert row["agent"] is False and row["back"] is None
     assert "1 without a sentence for the owner: widgets#7" in str(published("latest")["summary"])
 
 
@@ -608,3 +671,15 @@ def test_half_a_search_for_missing_labels_passes_as_none_missing(github: Replies
     github["half"] = True
     assert pull_asks.main(ARGS) == 1
     assert published("rows") == before
+
+@pytest.mark.parametrize(("body", "back"), [
+    ("Repaired: Wrong body.", None),
+    (f"{MERGE}\nRepaired: " + "x" * 301, None),
+    ("Repaired: Wrong body.\nCloses #5", "x" * 300),
+])
+def test_a_repair_has_no_step_or_comes_from_the_wrong_body(github: Replies, body: str, back: str | None) -> None:
+    github[PULL]["body"] = body
+    add_issue(github, 5, f"{MERGE}\nRepaired: " + "x" * 300)
+    _ = pull_asks.main(ARGS)
+    row, = published("rows")["rows"]
+    assert row["back"] == back
