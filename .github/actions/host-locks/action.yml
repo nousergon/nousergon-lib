@@ -16,6 +16,9 @@ inputs:
   wheel:
     description: The path of a wheel to use in place of a published version
     default: ""
+  artifact:
+    description: The name of an artifact of this run whose files the release holds beside the locks. Without it there is no release.
+    default: ""
   verify:
     description: A command that must work once the locks are installed. It starts in the folder that holds one environment per lock.
     default: "true"
@@ -32,7 +35,7 @@ runs:
       run: |
         set -euo pipefail
         [ -n "$VERSION" ] || [ -n "$WHEEL" ]
-        # A release shows only with its locks. If this read fails for another reason, `gh release create` refuses a second one.
+        # A release shows only with all its files. If this read fails for another reason, `gh release create` refuses a second one.
         if [ -z "$WHEEL" ] && gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" --silent; then
           echo "v$VERSION has its release."
         else
@@ -63,6 +66,12 @@ runs:
         "$GITHUB_ACTION_PATH/host_locks.sh" "$PACKAGE" "$PIN" "$SOURCES" "$RUNNER_TEMP/host-locks" "$RUNNER_TEMP/host-environments"
         (cd "$RUNNER_TEMP/host-environments" && bash -euo pipefail -c "$VERIFY")
         (cd "$RUNNER_TEMP/host-locks" && sha256sum -- *-host.lock) | tee -a "$GITHUB_STEP_SUMMARY"
+    # Only now, so that what the locks install can't change these files.
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      if: steps.release.outputs.missing && !inputs.wheel && inputs.artifact
+      with:
+        name: ${{ inputs.artifact }}
+        path: ${{ runner.temp }}/host-locks
     - name: Release the locks
       if: steps.release.outputs.missing && !inputs.wheel
       shell: bash
@@ -70,5 +79,5 @@ runs:
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}
         VERSION: ${{ inputs.version }}
-      # With its assets, a release is created as a draft and shown only once they are all uploaded.
-      run: gh release create "v$VERSION" "$RUNNER_TEMP"/host-locks/*-host.lock --verify-tag --title "v$VERSION" --generate-notes
+      # With its assets, a release is created as a draft and shown only once they are all uploaded. So GitHub may keep it unchangeable.
+      run: gh release create "v$VERSION" "$RUNNER_TEMP"/host-locks/* --verify-tag --title "v$VERSION" --generate-notes
