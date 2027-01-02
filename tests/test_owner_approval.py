@@ -45,7 +45,6 @@ class GitHub:
         self.pull: dict[str, Any] = {"number": 7, "state": "open", "labels": [], "body": None,
                                      "base": {"ref": "main", "sha": "b" * 40}, "head": {"ref": "x", "sha": HEAD}}
         self.review = {"id": 5, "user": {"login": "owner"}, "state": "APPROVED", "commit_id": HEAD}
-        self.later: list[dict[str, object]] = []
         self.comments: list[dict[str, object]] = []
         self.run = {"id": 9, "path": agent_pr.HOLDS, "status": "completed", "conclusion": "failure", "run_started_at": "T0"}
         self.writes: list[tuple[str, str, object]] = []
@@ -73,8 +72,6 @@ class GitHub:
         assert token == "app-token"
         if "/actions/runs?" in path:
             return {"workflow_runs": [self.run]}, ""
-        if path.startswith(f"{PULL}/reviews?"):
-            return [self.review, *self.later], ""
         return {PULL: self.pull, f"{PULL}/reviews/5": self.review}.get(path, self.comments), ""
 
 
@@ -164,13 +161,6 @@ def test_a_key_that_mints_no_token_looks_like_no_approvals_or_shows_in_the_log(g
 
 def test_a_check_that_still_runs_raises_the_alarm(github):
     github.run["status"] = "in_progress"
-    owner_approval.confirm(NOW)
-    assert github.merges == []
-
-
-def test_an_approval_that_the_owner_took_back_is_merged(github):
-    github.run["conclusion"] = "success"
-    github.later = [{**github.review, "id": 6, "state": "CHANGES_REQUESTED"}]
     owner_approval.confirm(NOW)
     assert github.merges == []
 

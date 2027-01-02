@@ -64,7 +64,7 @@ class GitHub:
         self.posted: object = None
         self.open_pulls: list[object] = []
         self.events: list[object] = []
-        self.comments: list[object] = []
+        self.comments: list[dict[str, object]] = []
         self.reviews: list[object] = []
         self.held: list[list[dict[str, object]]] = [[]]
 
@@ -106,7 +106,8 @@ class GitHub:
             "head=acme:fix": self.open_pulls,
             "/issues/7/events?per_page=100": self.events,
             "/issues/7/comments?per_page=100": self.comments,
-            "/issues/7/comments?per_page=100&page=1": self.comments,
+            "/issues/7/comments?per_page=100&page=1": [
+                {"created_at": "T0", "updated_at": "T0", "performed_via_github_app": None, **row} for row in self.comments],
             "/collaborators/owner/permission": {"permission": "admin"},
             "/collaborators/outsider/permission": {"permission": "read"},
             "/collaborators/robot[bot]/permission": {"permission": "write"},
@@ -334,6 +335,13 @@ def _red_line_with_its_review(case, monkeypatch) -> None:
     monkeypatch.setenv("AGENT_PR_APPROVER", "owner")
     case.change("limits.yaml", "max_position: 50\n")
     case.github.reviews = [{"user": _user("judge[bot]"), "state": "APPROVED", "commit_id": case.head}]
+
+
+def test_a_small_change_that_the_owner_sent_back_is_merged(case):
+    case.github.comments = [_approval(case)]
+    case.github.reviews = [{"user": _user("owner"), "state": "CHANGES_REQUESTED", "commit_id": case.head, "submitted_at": "T2"}]
+    assert case.run("merge")["reason"] == "owner_asked_for_changes"
+    assert case.github.writes == []
 
 
 def test_a_red_line_that_the_owner_approved_is_refused(case, monkeypatch):

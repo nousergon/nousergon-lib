@@ -13,7 +13,8 @@ per pull request: its number and head, the ``result`` and the findings.
 - ``approved``: ``--approver`` approved it at this exact head, with GitHub's Approve button in a browser or with a
   comment ``approve SHA``. Without a red line that takes the place of the review, so a refused change isn't stuck; a
   red line needs both.
-- ``needs_approval``: a red line without that. A new commit needs a new approval.
+- ``needs_approval``: a red line without that, or any change for which ``--approver`` asked for changes at this exact
+  head and hasn't approved it since. A new commit needs a new approval.
 - ``unreadable``: the event or GitHub's answer could not be read, so nobody knows whether it was approved.
 
 A change is a red line also when its rules or its content can't be read, so the owner can still let it in, and when
@@ -24,8 +25,7 @@ exits 0: use it to see what the check would stop.
 
 GitHub doesn't say of a review whether a program sent it with the approver's login. Its audit log does, and this check
 can't read that. So a review of the approver counts once the App ``--reviewer`` has written :func:`counts` about it,
-which :mod:`nousergon_lib.owner_approval` does after it has looked the review up in the log. It stops to count when the
-approver dismisses it or asks for changes later.
+which :mod:`nousergon_lib.owner_approval` does after it has looked the review up in the log.
 
 Of a comment GitHub says whether an App wrote it for the approver. One that an App wrote or that was edited is no
 approval: somebody else may have written its words. The comment goes when approvals by button have proven themselves.
@@ -121,10 +121,10 @@ _PULLS = TypeAdapter(list[Pull])
 VOTES = frozenset({"APPROVED", "CHANGES_REQUESTED", "DISMISSED"})
 
 
-def said_yes(comments: Iterable[Comment], head: str, approver: str) -> bool:
+def said_yes(comment: Comment, head: str, approver: str) -> bool:
     """Whether ``approver``'s login wrote ``approve`` and exactly this commit, not through an App, and unedited since."""
-    return any(c.user is not None and c.user.login == approver and c.performed_via_github_app is None
-               and c.created_at == c.updated_at and c.body.strip().lower() == f"approve {head}" for c in comments)
+    return (comment.user is not None and comment.user.login == approver and comment.performed_via_github_app is None
+            and comment.created_at == comment.updated_at and comment.body.strip().lower() == f"approve {head}")
 
 
 def counts(review: int, head: str) -> str:
@@ -138,23 +138,22 @@ def said_by(comments: Iterable[Comment], app: str) -> dict[str, str]:
             if c.user is not None and c.user.login == app and c.created_at == c.updated_at}
 
 
-def owner_approved(get: Get, repo: str, number: int, head: str, approver: str, apps: Iterable[str]) -> bool:
-    """Whether ``approver`` approved exactly ``head``: with a comment of their own, or with a review that one of ``apps``
-    says counts and that they haven't taken back since."""
+def owner_says(get: Get, repo: str, number: int, head: str, approver: str, apps: Iterable[str]) -> Literal["yes", "no"] | None:
+    """``approver``'s last word on exactly ``head``; None when they haven't said any.
+
+    Yes is a comment of their own (:func:`said_yes`) or an approving review that one of ``apps`` says counts. No is a review
+    that asks for changes. It needs no App's word: whoever wrote it with the approver's login, it only holds the change.
+    Nothing but a later yes ends it, or its dismissal."""
     comments = list(comments_of(get, repo, number))
-    if said_yes(comments, head, approver):
-        return True
-    lines = {line for app in apps for line in said_by(comments, app)}
-    if not any(line.endswith(f" of {head} counts.") for line in lines):
-        return False
-    yes = False
-    for vote in reviews_of(get, repo, number):
-        if vote.user is not None and vote.user.login == approver:
-            if vote.state == "CHANGES_REQUESTED":
-                yes = False
-            elif vote.state == "APPROVED" and vote.commit_id == head and counts(vote.id, head) in lines:
-                yes = True
-    return yes
+    counted = {line for app in apps for line in said_by(comments, app)}
+    votes = [vote for vote in reviews_of(get, repo, number)
+             if vote.user is not None and vote.user.login == approver and vote.commit_id == head]
+    yes = [c.created_at for c in comments if said_yes(c, head, approver)]
+    yes += [v.submitted_at or "" for v in votes if v.state == "APPROVED" and counts(v.id, head) in counted]
+    no = [v.submitted_at for v in votes if v.state == "CHANGES_REQUESTED"]
+    if not no:
+        return "yes" if yes else None
+    return "yes" if None not in no and any(when > max(filter(None, no)) for when in yes) else "no"
 
 
 def approved(reviews: Iterable[Review], head: str, reviewer: str) -> bool:
@@ -240,15 +239,14 @@ def judge(pull: Tested, get: Get, root: Path, repo: str, approver: str, reviewer
     found += [f"red line {line}: the pull request's own text says so" for line in sorted(declared(now.body or ""))]
     complexity = complexity_at(answer, lambda path: get(f"/repos/{repo}/{path}")[0])
     needs = reviewer is not None and review_required(complexity, red_line=bool(found))
-
-    def owner() -> bool:
-        return owner_approved(get, repo, pull.number, pull.head, approver, [reviewer] if reviewer else [])
-
+    said = owner_says(get, repo, pull.number, pull.head, approver, [reviewer] if reviewer else [])
+    if said == "no":
+        return "needs_approval", found
     if reviewer is not None and needs and not approved(reviews_of(get, repo, pull.number), pull.head, reviewer):
-        return "approved" if not found and owner() else "needs_review", found
+        return "approved" if not found and said == "yes" else "needs_review", found
     if not found:
         return "reviewed" if needs else "ordinary", found
-    return "approved" if owner() else "needs_approval", found
+    return "approved" if said == "yes" else "needs_approval", found
 
 
 def main(argv: Sequence[str] | None = None) -> int:

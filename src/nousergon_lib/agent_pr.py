@@ -30,7 +30,8 @@ first line is ``PASS at head SHA``, by a person who can write to the repository 
 the agent needs no login. It only adds commits: to a new branch that shares its history with ``main``, or on top of what
 the branch has. It takes no branch outside :data:`AGENT_BRANCHES`, so never ``main``, and no change to a workflow.
 
-``merge`` lands exactly the commit it was given, by the branch's merge queue or by squash. It refuses when the
+``merge`` refuses every change for which the approver asked for changes at this commit and hasn't approved it since. It
+lands exactly the commit it was given, by the branch's merge queue or by squash. It refuses when the
 head moved, a check is not green, the pull request is a draft, the change can't be classified, or the review it needs has
 not passed this commit. It never approves, and never asks GitHub to bypass a rule.
 
@@ -71,7 +72,7 @@ import urllib.error
 import urllib.parse
 from collections.abc import Iterable, Sequence
 from datetime import datetime
-from functools import cache, partial
+from functools import partial
 from pathlib import Path
 from typing import Protocol, cast, get_args
 
@@ -83,7 +84,7 @@ from nousergon_lib.merge_policy import Family, complexity_at, may_judge, review_
 from nousergon_lib.merge_queue import active_merge_queue, required_contexts
 from nousergon_lib.principles_review import git_command
 from nousergon_lib.redline import classify_change, declared, lines_of, policy_at
-from nousergon_lib.redline.approval import VOTES, owner_approved, reviews_of
+from nousergon_lib.redline.approval import VOTES, owner_says, reviews_of
 
 COMPONENT = "agent-pr"
 BASE = "main"
@@ -859,13 +860,12 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
         raise Stopped("refused", reason)
     approver = os.environ.get("AGENT_PR_APPROVER", "")
 
-    @cache
-    def approved() -> bool:
-        return bool(approver) and owner_approved(
-            partial(repo.call, "GET"), repo.full_name, args.pull, head, approver, os.environ.get("AGENT_PR_REVIEWERS", "").split())
-
+    said = owner_says(partial(repo.call, "GET"), repo.full_name, args.pull, head, approver,
+                      os.environ.get("AGENT_PR_REVIEWERS", "").split()) if approver else None
+    if said == "no":
+        raise Stopped("refused", "owner_asked_for_changes")
     labels = [_label_name(row) for row in _rows(pull.get("labels"))]
-    if (ASK_LABEL in labels or _operator_hold(repo, args.pull, approver)) and not approved():
+    if (ASK_LABEL in labels or _operator_hold(repo, args.pull, approver)) and said != "yes":
         raise Stopped("refused", "person_merges")
     complexity = complexity_at(pull, repo.repo)
     log.step("pull", complexity=complexity)
@@ -880,7 +880,7 @@ def _merge(args: argparse.Namespace, log: Log) -> None:
         lines, read = red_lines(repo, head=head, body=str(pull.get("body") or ""))
     except Exception as exc:  # noqa: BLE001 -- whatever stops the classifier, an unclassified change is held
         raise Stopped("refused", "red_line_unclassifiable", error=type(exc).__name__) from None
-    if lines and not (read and approved()):
+    if lines and not (read and said == "yes"):
         _ask_operator(repo, args.pull, log)
         raise Stopped("refused", "red_line_needs_a_person", red_lines=lines)
     log.step("red-line", red_lines=lines, approver=approver if lines else None)

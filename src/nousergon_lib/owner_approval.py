@@ -11,8 +11,8 @@ App looks up each new review of the owner there, and says on the pull request wh
 1. writes once whether the approval counts. It counts only when the log names no key and a browser sent it. GitHub's
    phone app signs in with a key like the command line, so it doesn't count;
 2. runs the ``principles`` check again if that has started before, and
-3. asks the function that merges to merge exactly this commit, unless the owner asked for changes since. That one applies every rule of its own, so it may refuse
-   until the checks are green, and is asked again at the next pass.
+3. asks the function that merges to merge exactly this commit. That one applies every rule, also that the owner
+   hasn't asked for changes since. It may refuse until the checks are green, and is asked again at the next pass.
 
 It takes nothing from who calls it, so a caller can't make an approval count. A program that works in the owner's own
 signed-in browser still looks like them.
@@ -41,7 +41,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from nousergon_lib.agent_pr import Json, Log, Repository, next_page, run_check_again
 from nousergon_lib.github_app import CredentialConfig, CredentialError, mode_token, organization_token
 from nousergon_lib.issue_rules import Stopped
-from nousergon_lib.redline.approval import Pull, Review, comments_of, counts, owner_approved, said_by
+from nousergon_lib.redline.approval import Pull, Review, comments_of, counts, said_by
 
 #: How long a pass looks back: a function that stood still this long has raised its alarm.
 WINDOW = timedelta(hours=2)
@@ -114,16 +114,15 @@ def _one(entry: Entry, config: CredentialConfig, approver: str, app: str, merger
     path = f"/repos/{repo.full_name}/issues/{number}/comments"
     line, why = (counts(review.id, head), "It was given in a browser, without a key.") if entry.by_hand() else (
         f"Approval {review.id} doesn't count.",
-        "GitHub's log says that it was sent with a key: by a program, by the command line or by GitHub's phone app. "
+        "By GitHub's log it didn't come from a browser: a program, the command line or GitHub's phone app sent it. "
         "To approve, open this page in a browser.")
-    get = partial(repo.call, "GET")
-    when = said_by(comments_of(get, repo.full_name, number), app).get(line)
+    when = said_by(comments_of(partial(repo.call, "GET"), repo.full_name, number), app).get(line)
     if when is None:
         said = cast(Json, repo.call("POST", path, {"body": f"{line}\n\n{why}"})[0])
         when = str(said.get("created_at"))
         log.step("say", repo=name, pull=number, head=head, review=review.id, counts=entry.by_hand(),
                  key=entry.programmatic_access_type)
-    if not entry.by_hand() or not owner_approved(get, repo.full_name, number, head, approver, [app]):
+    if not entry.by_hand():
         return
     if (again := run_check_again(repo, head, passed=True, since=when, wait=0)) == "started":
         log.step("check", repo=name, pull=number, head=head, run=again)
