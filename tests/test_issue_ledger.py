@@ -877,29 +877,33 @@ def test_more_labelled_issues_than_a_search_gives_end_the_whole_run(world: World
 
 
 @pytest.mark.parametrize("change", ["edited", "labelled", "unlabelled", "another order"])
-def test_an_issue_that_changes_between_two_pages_ends_the_run_or_hides_another(world: World, change: str) -> None:
+@pytest.mark.parametrize("always", [False, True])
+def test_an_issue_that_changes_between_two_pages_ends_the_run_or_hides_another(
+        world: World, change: str, always: bool) -> None:
     settings = labelled(world, 500)
-    late = world.add("b", 1)
-    newest = world.items["a", 500]
+    world.label(world.add("b", 1), "other")
+    late, newest, turns = world.items["b", 1], world.items["a", 500], 0
 
     def read(path: str) -> tuple[object, str]:
+        nonlocal turns
         page, link = deepcopy(world.api("GET", path, "t"))
-        if "created:<" in urllib.parse.unquote(path):
+        if "created:<" in urllib.parse.unquote(path) or path.endswith("&per_page=1") or not (always or turns < 2):
             return page, link
-        if link and "&page=" not in path:  # between the first page and the second
+        if "&page=" not in path:  # between the first page and the second
+            turns += 1
             if change == "edited":
                 newest["body"] = "Keep all rows together."
             elif change == "labelled":
-                world.label(late, REVIEW_LABEL)
+                world.label(late, REVIEW_LABEL, on=turns % 2 == 1)
             elif change == "unlabelled":
-                world.label(newest, REVIEW_LABEL, on=False)
+                world.label(newest, REVIEW_LABEL, on=turns % 2 == 0)
         elif change == "another order" and "&page=2" in path:
             page["items"][0] = newest  # type: ignore[index]
         return page, link
 
     github = issue_ledger.GitHub("t", read=read)
-    if change in ("unlabelled", "another order"):
-        with pytest.raises(ValueError, match="of them different"):
+    if always and change != "edited":
+        with pytest.raises(ValueError, match="different results of its"):
             issue_ledger.levels(github, settings, world.now)
     else:
         rows = issue_ledger.levels(github, settings, world.now)
@@ -1668,13 +1672,14 @@ def test_a_plan_whose_title_github_search_cannot_quote_fails_the_run_rather_than
 
 def test_a_search_cut_at_githubs_thousand_results_fails_the_run_rather_than_counting_part_of_it() -> None:
     # The first page counts 1,001; a match vanishes before the last page, which counts 1,000.
-    first = {"total_count": 1001, "incomplete_results": False, "items": [{"number": 1}] * 100}
-    rest = {"total_count": 1000, "incomplete_results": False, "items": [{"number": 1}] * 100}
-    pages = iter([(first, '<https://x/2>; rel="next"')] + [(rest, f'<https://x/{n}>; rel="next"') for n in range(3, 11)]
-                 + [(rest, "")])
-    github = issue_ledger.GitHub("t", read=lambda path: next(pages))
-    with pytest.raises(ValueError, match="1000 of its 1001"):
-        list(github.pages("/search/issues?q=x"))
+    def read(path: str) -> tuple[object, str]:
+        number = int(path.rpartition("/")[2]) if path.startswith("https") else 1
+        items = [{"node_id": f"{number} {one}"} for one in range(100)]
+        page = {"total_count": 1001 if number == 1 else 1000, "incomplete_results": False, "items": items}
+        return page, f'<https://x/{number + 1}>; rel="next"' if number < 10 else ""
+
+    with pytest.raises(ValueError, match="1000 different results of its 1001"):
+        list(issue_ledger.GitHub("t", read=read).pages("/search/issues?q=x"))
 
 
 @pytest.mark.parametrize("description", [
