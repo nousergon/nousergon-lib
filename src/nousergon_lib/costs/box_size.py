@@ -20,7 +20,7 @@ import sys
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Literal, Self, cast
+from typing import Annotated, Literal, Self
 from uuid import uuid4
 
 import boto3  # pyright: ignore[reportMissingTypeStubs] - untyped SDK
@@ -70,9 +70,11 @@ class Folders(BaseModel):
 
     #: `du -x -B1` output, one "bytes<TAB>path" line per folder, written just before the run by a step that may read
     #: every folder. This process only reads the sizes, never the folders.
-    sizes_file: Path
+    sizes_file: Annotated[Path, Field(strict=False)]
     #: The last day's sizes, kept between runs, so that each size has its change since the day before.
-    state_file: Path
+    state_file: Annotated[Path, Field(strict=False)]
+    #: The folder du walked. du prints it last, so a file without it as its last line was cut short.
+    root: Annotated[str, Field(pattern=r"^/")] = "/"
     #: A folder smaller than this on both days is left out.
     min_gib: Annotated[float, Field(ge=0)] = 0.25
 
@@ -176,25 +178,52 @@ class _State(_Day):
     before: _Day | None = None
 
 
-def _sizes(path: Path, now: datetime) -> dict[str, int]:
-    age = now - datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
-    if age > MAX_AGE:
-        raise ValueError("stale sizes file")
+#: A folder name is published only in this form; any other name, or one that looks like a token, shows as `*`.
+SAFE_NAME = re.compile(r"[A-Za-z0-9._-]{1,40}")
+TOKEN_LIKE = re.compile(r"[A-Za-z0-9]{20,}")
+#: A sizes file dated this far ahead of the clock is refused, as one older than MAX_AGE is.
+CLOCK_SKEW = timedelta(minutes=5)
+
+
+def shown(folder: str) -> str:
+    """The folder's path with each name that could carry a private fact replaced by `*`."""
+    parts = [part if SAFE_NAME.fullmatch(part) and not TOKEN_LIKE.search(part) else "*" for part in folder.split("/") if part]
+    return "/" + "/".join(parts)
+
+
+def _sizes(folders: Folders, now: datetime) -> dict[str, int]:
+    """du's sizes, refused when stale, dated ahead of the clock, repeated, or cut short before the root's line."""
+    age = now - datetime.fromtimestamp(folders.sizes_file.stat().st_mtime, timezone.utc)
+    if not -CLOCK_SKEW <= age <= MAX_AGE:
+        raise ValueError("sizes file out of date")
     sizes: dict[str, int] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+    last = None
+    for line in folders.sizes_file.read_text(encoding="utf-8").splitlines():
         found = re.fullmatch(r"(\d+)\t(/[^\t]*)", line)
         if found is None:
             raise ValueError("unreadable sizes line")
-        sizes[found[2]] = int(found[1])
-    if not sizes:
-        raise ValueError("empty sizes file")
+        if found[2] in sizes:
+            raise ValueError("repeated sizes line")
+        sizes[last := found[2]] = int(found[1])
+    if last != folders.root:
+        raise ValueError("sizes file cut short")
     return sizes
 
 
+def _write_state(path: Path, state: _State) -> None:
+    """Replace the state in one step, so that a full disk or a stop leaves the old one whole."""
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}")
+    try:
+        _ = temporary.write_text(state.model_dump_json(), encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _folders(config: BoxSizeConfig, folders: Folders, now: datetime, publish: bool) -> Measurement:
-    """Publish the large folders with their change since the last earlier day, then keep today's sizes."""
+    """Publish the large folders with their change since the last earlier day; a publishing run keeps today's sizes."""
     today = now.astimezone(timezone.utc).date()
-    sizes = _sizes(folders.sizes_file, now)
+    sizes = _sizes(folders, now)
     state = (_State.model_validate_json(folders.state_file.read_text(encoding="utf-8"))
              if folders.state_file.exists() else None)
     before: _Day | None = None
@@ -202,23 +231,25 @@ def _folders(config: BoxSizeConfig, folders: Folders, now: datetime, publish: bo
         before = _Day(day=state.day, bytes=state.bytes) if state.day < today else state.before
     old = before.bytes if before is not None else {}
     least = folders.min_gib * GIB
-    rows: list[dict[str, object]] = []
-    for folder in sorted(sizes.keys() | old.keys()):
-        size, was = sizes.get(folder, 0), old.get(folder, 0)
-        if max(size, was) >= least:
-            rows.append({"folder": folder, "gib": round(size / GIB, 2),
-                         "change_gib": round((size - was) / GIB, 2) if before is not None else None,
-                         "since": before.day.isoformat() if before is not None else None})
-    rows.sort(key=lambda row: (-float(cast(float, row["change_gib"] or 0)), -float(cast(float, row["gib"])), str(row["folder"])))
-    rows = rows[:FOLDER_ROWS]
+    # Ranked by the exact bytes; rounded only for publication.
+    found = [(size - was if before is not None else 0, size, folder)
+             for folder in sizes.keys() | old.keys()
+             if max(size := sizes.get(folder, 0), was := old.get(folder, 0)) >= least]
+    found.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    found = found[:FOLDER_ROWS]
+    rows = [{"folder": shown(folder), "gib": round(size / GIB, 2),
+             "change_gib": round(change / GIB, 3) if before is not None else None,
+             "since": before.day.isoformat() if before is not None else None}
+            for change, size, folder in found]
     store_rows(config.check_id, rows, bucket=config.checks_bucket, now=now, publish=publish, name=FOLDERS_KEY)
-    folders.state_file.write_text(_State(day=today, bytes=sizes, before=before).model_dump_json(), encoding="utf-8")
+    if publish:
+        _write_state(folders.state_file, _State(day=today, bytes=sizes, before=before))
     if before is None:
         return Measurement(key=FOLDERS_KEY, state="ok", detail=f"{len(rows)} large folders recorded; changes from tomorrow",
                            observed_at=now, max_age=MAX_AGE, final_at=now)
-    grown = [row for row in rows if float(cast(float, row["change_gib"] or 0)) > 0][:3]
-    named = ", ".join(f"{row['folder']} +{row['change_gib']} GiB" for row in grown) or "none"
-    largest = float(cast(float, grown[0]["change_gib"])) if grown else 0.0
+    grown = [(change, folder) for change, _, folder in found if change > 0][:3]
+    named = ", ".join(f"{shown(folder)} +{change / GIB:.3f} GiB" for change, folder in grown) or "none"
+    largest = round(grown[0][0] / GIB, 3) if grown else 0.0
     return Measurement(key=FOLDERS_KEY, state="ok", detail=f"grew most since {before.day}: {named}", value=largest,
                        observed_at=now, max_age=MAX_AGE, final_at=now)
 

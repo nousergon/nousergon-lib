@@ -242,16 +242,23 @@ def test_a_refused_call_preserves_other_figures_and_hides_error_text(readings, c
     assert "private response" not in capsys.readouterr().out
 
 
+
 def folders_config(tmp_path, min_gib=1.0):
     folders = box_size.Folders(sizes_file=tmp_path / "du.tsv", state_file=tmp_path / "state.json", min_gib=min_gib)
     return config().model_copy(update={"folders": folders})
 
 
-def folders_on(cfg, now, sizes, stored):
-    cfg.folders.sizes_file.write_text("".join(f"{int(gib * box_size.GIB)}\t{path}\n" for path, gib in sizes.items()))
+def write_sizes(cfg, sizes):
+    lines = [f"{int(gib * box_size.GIB)}\t{path}\n" for path, gib in sizes.items()]
+    cfg.folders.sizes_file.write_text("".join(lines) + f"{int(sum(sizes.values()) * box_size.GIB)}\t/\n")
+
+
+def folders_on(cfg, now, sizes, stored, publish=True):
+    write_sizes(cfg, sizes)
+    os.utime(cfg.folders.sizes_file, (now.timestamp(), now.timestamp()))
     with (patch.object(box_size, "live_type", return_value="example1.small"),
           patch.object(box_size, "store_rows", side_effect=lambda *a, **k: stored.append((a, k)))):
-        return box_size.measure(cfg, now, "example-run")[-1]
+        return box_size.measure(cfg, now, "example-run", publish)[-1]
 
 
 def test_the_folder_that_fills_the_disk_is_named_with_its_growth_since_the_day_before(tmp_path):
@@ -260,27 +267,63 @@ def test_the_folder_that_fills_the_disk_is_named_with_its_growth_since_the_day_b
                        {"/var": 10, "/opt": 5, "/srv": 0.1}, stored)
     assert (first.key, first.state, first.value) == ("folders", "ok", None)
     assert "changes from tomorrow" in first.detail
-    assert [row["folder"] for row in stored[0][0][1]] == ["/var", "/opt"]
+    assert [row["folder"] for row in stored[0][0][1]] == ["/", "/var", "/opt"]
     assert stored[0][1]["name"] == "folders"
     now = datetime.now(timezone.utc)
     second = folders_on(cfg, now, {"/var": 12, "/opt": 5.5, "/new": 2}, stored)
-    rows = stored[1][0][1]
-    assert [(row["folder"], row["change_gib"]) for row in rows] == [("/var", 2.0), ("/new", 2.0), ("/opt", 0.5)]
-    assert second.value == 2.0 and "/var +2.0 GiB" in second.detail
+    rows = [(row["folder"], row["change_gib"]) for row in stored[1][0][1]]
+    assert rows == [("/", 4.4), ("/var", 2.0), ("/new", 2.0), ("/opt", 0.5)]
+    assert second.value == 4.4 and "/var +2.000 GiB" in second.detail
     again = folders_on(cfg, now, {"/var": 13, "/opt": 5.5}, stored)
-    assert [(row["folder"], row["change_gib"]) for row in stored[2][0][1]][0] == ("/var", 3.0)
-    assert again.value == 3.0
+    assert ("/var", 3.0) in [(row["folder"], row["change_gib"]) for row in stored[2][0][1]]
+    assert again.value == 3.4
 
 
-def test_stale_or_unreadable_folder_sizes_are_unknown_and_publish_nothing(tmp_path):
+def test_growth_is_ranked_by_exact_bytes_not_by_its_rounded_figure(tmp_path):
+    cfg, stored = folders_config(tmp_path, min_gib=0), []
+    folders_on(cfg, datetime.now(timezone.utc) - timedelta(days=1) + timedelta(minutes=1), {"/a": 5, "/b": 1}, stored)
+    write = {"/a": 5 + 0.001, "/b": 1 + 0.002}
+    measured = folders_on(cfg, datetime.now(timezone.utc), write, stored)
+    assert [row["folder"] for row in stored[1][0][1]][1:] == ["/b", "/a"]
+    assert measured.detail.index("/b") < measured.detail.index("/a")
+
+
+def test_a_dry_run_keeps_the_baseline_of_the_next_published_run(tmp_path):
     cfg, stored = folders_config(tmp_path), []
-    cfg.folders.sizes_file.write_text(f"{box_size.GIB * 2}\t/private/path\n")
-    old = datetime.now(timezone.utc).timestamp() - 7200
-    os.utime(cfg.folders.sizes_file, (old, old))
+    folders_on(cfg, datetime.now(timezone.utc), {"/var": 10}, stored, publish=False)
+    assert not cfg.folders.state_file.exists()
+
+
+def test_names_that_could_carry_a_private_fact_are_never_published(tmp_path):
+    cfg, stored = folders_config(tmp_path), []
+    secret = "/home/person@example.com/sk" + "A1b2C3d4E5f6G7h8J9k0L1m2"
+    measured = folders_on(cfg, datetime.now(timezone.utc), {secret: 5}, stored)
+    published = json.dumps([stored, measured.detail], default=str)
+    assert "example.com" not in published and "A1b2" not in published
+    assert "/home/*/*" in published
+
+
+def test_the_yaml_config_takes_folder_paths_as_text(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("check_id: example-size\nchecks_bucket: example-checks\ncadence_minutes: 1440\n"
+                    "grace_minutes: 60\ninstance_type: example1.small\nnext_review: 2030-04-05\nreason: review\n"
+                    f"folders: {{sizes_file: {tmp_path}/du.tsv, state_file: {tmp_path}/state.json}}\n")
+    with patch.object(box_size, "run_check", return_value=0) as run:
+        assert box_size.main(["--config", str(path)]) == 0
+    assert run.call_args.kwargs["expected"] == (*box_size.EXPECTED, "folders")
+
+
+@pytest.mark.parametrize("fault", ["stale", "future", "unreadable", "repeated", "cut_short"])
+def test_a_sizes_file_that_cannot_be_trusted_is_unknown_and_changes_nothing(tmp_path, fault):
+    cfg, stored = folders_config(tmp_path), []
+    text = {"unreadable": "not a size line /private/path\n", "repeated": f"{box_size.GIB * 2}\t/private\n" * 2 + "1\t/\n",
+            "cut_short": f"{box_size.GIB * 2}\t/private/path\n"}.get(fault, f"{box_size.GIB * 2}\t/private/path\n1\t/\n")
+    cfg.folders.sizes_file.write_text(text)
+    shift = {"stale": -7200, "future": 3600}.get(fault, 0)
+    stamp = datetime.now(timezone.utc).timestamp() + shift
+    os.utime(cfg.folders.sizes_file, (stamp, stamp))
     with (patch.object(box_size, "live_type", return_value="example1.small"),
           patch.object(box_size, "store_rows", side_effect=lambda *a, **k: stored.append(a))):
-        measured = box_size.measure(cfg, datetime.now(timezone.utc), "example-run")[-1]
-        assert (measured.state, measured.detail) == ("unknown", "ValueError")
-        cfg.folders.sizes_file.write_text("not a size line /private/path\n")
-        assert box_size.measure(cfg, datetime.now(timezone.utc), "example-run")[-1].state == "unknown"
+        measured = box_size.measure(cfg, datetime.now(timezone.utc), "example-run", True)[-1]
+    assert (measured.state, measured.detail) == ("unknown", "ValueError")
     assert stored == [] and not cfg.folders.state_file.exists()
