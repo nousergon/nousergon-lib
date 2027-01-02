@@ -91,7 +91,7 @@ from nousergon_lib.github_http import api_json
 from nousergon_lib.pg_schema import transaction
 from nousergon_lib.required_env import required_env
 from nousergon_lib.retired_uses import Unit, from_release, loaded_units
-from nousergon_lib.run_check import ATTENTION_EXIT, PAGING_EXIT, Measurement, run_check
+from nousergon_lib.run_check import UNIT_SUCCESS_EXITS, Measurement, run_check
 from nousergon_lib.step_log import step_log
 from nousergon_lib.workflow_health import fires_between, read_schedule
 from nousergon_lib.yaml_strict import safe_load_unique
@@ -148,7 +148,7 @@ class Component(BaseModel):
     #: Who takes the fix as their next item.
     owner: str = Field(min_length=1)
     timer: Timer | None = None
-    #: The timer's service runs ``run_check``, so ``ATTENTION_EXIT`` and ``PAGING_EXIT`` are correct finishes.
+    #: The timer's service runs ``run_check``, so ``UNIT_SUCCESS_EXITS`` are correct finishes.
     run_check: bool = False
     repository: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")] | None = None
     workflow: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._-]+\.ya?ml$")] | None = None
@@ -337,7 +337,7 @@ def _boot_runs(entries: Iterable[Mapping[str, object]], check: bool) -> list[Run
         elif kind == SKIPPED:
             run.outcome = "skipped"
         elif kind == FAILED:
-            found = check and entry.get("UNIT_RESULT") == "exit-code" and run.exit_status in (str(ATTENTION_EXIT), str(PAGING_EXIT))
+            found = check and entry.get("UNIT_RESULT") == "exit-code" and run.exit_status in map(str, UNIT_SUCCESS_EXITS)
             run.outcome = "good" if found else "bad"
     return runs
 

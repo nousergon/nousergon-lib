@@ -25,6 +25,11 @@ runs earlier, as root, to finish the virtualenv (for example to generate code in
 30 minutes (`DeployUnit`), so no product describes them; `enable` still lists the timer. A running deployer from
 before this key refuses such a release, so the release that brings this version goes live first.
 
+`check_unit` writes the template unit `<name>@.service` for a product that runs many `run_check` monitors (`CheckUnit`),
+and `timers` writes one timer for each name in its `at` and enables it, so `enable` does not list those (`Timers`).
+systemd judges a calendar expression when the host loads the timer, as with one written by hand. Here too the
+release that brings this version goes live first: an older deployer would install the next one without those timers.
+
 `qualify_changes` says how many commands at the end of `qualify` change something outside this host,
 such as a database migration.
 
@@ -137,6 +142,7 @@ from nousergon_lib.host_release import (
     reason,
     run_command,
 )
+from nousergon_lib.run_check import UNIT_SUCCESS_EXITS
 from nousergon_lib.yaml_strict import safe_load_unique
 
 Argv = tuple[str, ...]
@@ -260,6 +266,8 @@ def _in_home_folder(path: Path) -> bool:
     return any(plain.is_relative_to(folder) for folder in ("/home", "/root", "/run/user"))
 
 
+#: A product or a unit, as it stands in unit names and paths.
+Name = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")]
 Bytes = Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]*[KMG]$")]
 
 
@@ -271,24 +279,67 @@ class DeployUnit(_Section):
     memory_high: Bytes = "384M"
     memory_max: Bytes = "512M"
 
-    def write(self, block: Deploy, directory: Path) -> None:
+    def texts(self, block: Deploy) -> dict[str, str]:
+        """What to write: each unit's name and its text."""
         name, current = f"{block.product}-deploy", block.root / "current"
-        texts = {
-            "service": DEPLOY_SERVICE.format(
+        return {
+            f"{name}.service": DEPLOY_SERVICE.format(
                 product=block.product, python=current / "venv/bin/python", root=block.root,
                 config=current / "config" / block.source.config.name,
-                memory_high=self.memory_high, memory_max=self.memory_max,
+                memory_high=self.memory_high, memory_max=self.memory_max, memory_peak=MEMORY_PEAK,
                 protect_home="no" if _in_home_folder(block.home) or _in_home_folder(block.root) else "yes",
             ),
-            "timer": DEPLOY_TIMER.format(product=block.product, minutes=self.every_minutes),
+            f"{name}.timer": DEPLOY_TIMER.format(product=block.product, minutes=self.every_minutes),
         }
-        for suffix, text in texts.items():
-            file = directory / f"{name}.{suffix}"
-            if file.exists():
-                raise Refused(f"deploy.deploy_unit writes the deploy {suffix}, which the product also brings")
-            _ = file.write_text(text, encoding="utf-8")
 
 
+class CheckUnit(_Section):
+    """The template unit that runs a product's monitors. An instance is a check id: `<id>.conf` in the product's
+    folder sets MODULE and ARGS. A start during a run joins it."""
+
+    name: Name
+    #: For each instance. A monitor that needs much more, or keeps state between runs, has a unit of its own.
+    memory_high: Bytes = "256M"
+    memory_max: Bytes = "320M"
+    timeout_minutes: int = Field(default=45, ge=1)
+    #: Supplementary groups, such as `systemd-journal` for a monitor that reads the runs of other units.
+    groups: tuple[Name, ...] = ()
+    #: Starts `<notify>-ok@<id>.service` after a run that worked and `<notify>-fail@<id>.service` after one that did not.
+    notify: Name | None = None
+
+    def texts(self, block: Deploy) -> dict[str, str]:
+        """What to write: the unit's name and its text."""
+        notify = f"OnSuccess={self.notify}-ok@%i.service\nOnFailure={self.notify}-fail@%i.service\n" if self.notify else ""
+        groups = f"SupplementaryGroups={' '.join(self.groups)}\n" if self.groups else ""
+        region = f"Environment=AWS_DEFAULT_REGION={block.credentials.region}\n" if block.credentials else ""
+        return {
+            f"{self.name}@.service": CHECK_SERVICE.format(
+                notify=notify, groups=groups, region=region, product=block.product, current=block.root / "current",
+                success=" ".join(map(str, UNIT_SUCCESS_EXITS)), memory_high=self.memory_high, memory_max=self.memory_max,
+                memory_peak=MEMORY_PEAK, minutes=self.timeout_minutes,
+            )
+        }
+
+
+class Timers(_Section):
+    """One timer for each scheduled check. Each is enabled with the release."""
+
+    #: What a timer starts, with its name in place of `{name}`, such as `check@{name}.service`.
+    unit: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.@-]*\{name\}[A-Za-z0-9_.@-]*\.service$")]
+    #: Each timer's name and when it fires, as an `OnCalendar=` expression.
+    at: Annotated[dict[Name, Annotated[str, StringConstraints(pattern=r"^[^\s]([^\r\n]*[^\s])?$")]], Field(min_length=1)]
+
+    def texts(self, block: Deploy) -> dict[str, str]:  # noqa: ARG002 - as the other sections that write units
+        """What to write: each timer's name and its text."""
+        return {
+            f"{name}.timer": CHECK_TIMER.format(name=name, when=when, unit=self.unit.replace("{name}", name))
+            for name, when in self.at.items()
+        }
+
+
+#: Logs the most memory the run used, page cache included.
+MEMORY_PEAK = """\
+ExecStopPost=-/bin/sh -c 'echo "memory_peak_bytes=$$(cat "/sys/fs/cgroup$$(cut -d: -f3 /proc/self/cgroup)/memory.peak")"'"""
 #: Exit 75: another deploy holds the lock. TMPDIR: /tmp is memory on many hosts and would count as the unit's.
 DEPLOY_SERVICE = """\
 [Unit]
@@ -299,7 +350,7 @@ After=network-online.target
 [Service]
 Type=oneshot
 ExecStart={python} -I -m nousergon_lib.host_deploy --config {config} deploy
-ExecStopPost=-/bin/sh -c 'echo "memory_peak_bytes=$$(cat "/sys/fs/cgroup$$(cut -d: -f3 /proc/self/cgroup)/memory.peak")"'
+{memory_peak}
 SuccessExitStatus=75
 TimeoutStartSec=2h
 CacheDirectory=%N
@@ -323,10 +374,46 @@ OnUnitInactiveSec={minutes}min
 [Install]
 WantedBy=timers.target
 """
+#: `$DAYS` adds nothing until a person writes it to the file in /run, to catch up after an outage.
+CHECK_SERVICE = """\
+[Unit]
+Description=Run the %i check
+Wants=network-online.target
+After=network-online.target
+{notify}
+[Service]
+Type=oneshot
+SuccessExitStatus={success}
+DynamicUser=yes
+{groups}{region}EnvironmentFile=/etc/{product}/env
+EnvironmentFile={current}/config/%i.conf
+EnvironmentFile=-/run/{product}/%i.env
+WorkingDirectory={current}/config
+ExecStart={current}/venv/bin/python -I -m nousergon_lib.${{MODULE}} --publish $ARGS $DAYS
+Nice=19
+IOSchedulingClass=idle
+MemoryHigh={memory_high}
+MemoryMax={memory_max}
+Environment=TMPDIR=/var/tmp
+{memory_peak}
+TimeoutStartSec={minutes}min
+"""
+CHECK_TIMER = """\
+[Unit]
+Description=Schedule the {name} check
+
+[Timer]
+OnCalendar={when}
+Persistent=yes
+Unit={unit}
+
+[Install]
+WantedBy=timers.target
+"""
 
 
 class Deploy(LockSource):
-    product: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")]
+    product: Name
     user: str
     group: str
     home: PlainPath
@@ -345,6 +432,8 @@ class Deploy(LockSource):
     qualify: tuple[Argv, ...] = ()
     #: This module writes the units that deploy the product; without it the product brings them.
     deploy_unit: DeployUnit | None = None
+    check_unit: CheckUnit | None = None
+    timers: Timers | None = None
     #: How many commands at the end of `qualify` change something outside this host. A rehearsal
     #: leaves them out. A count, not a second list: a running deployer too old to know this key
     #: still runs them all.
@@ -366,7 +455,18 @@ class Deploy(LockSource):
             raise ValueError("qualify_changes counts more commands than qualify has")
         if (self.preflight is None) != (self.preflight_timeout_seconds is None):
             raise ValueError("preflight and preflight_timeout_seconds are set together")
+        if self.timers and (twice := sorted({f"{name}.timer" for name in self.timers.at} & set(self.enable))):
+            raise ValueError(f"timers enables {', '.join(twice)}: remove it from enable")
         return self
+
+    def written(self) -> dict[str, dict[str, str]]:
+        """The units this module writes: under each key of the section that asks for some, their names and texts."""
+        sections = {"deploy_unit": self.deploy_unit, "check_unit": self.check_unit, "timers": self.timers}
+        return {key: section.texts(self) for key, section in sections.items() if section}
+
+    def units(self) -> Units:
+        """What the release declares to systemd."""
+        return Units(self.workers, (*self.enable, *(f"{name}.timer" for name in (self.timers.at if self.timers else ()))))
 
 
 class ProductCheck(_Section):
@@ -568,7 +668,7 @@ def spec(block: Deploy, *, candidate: bool = False) -> ReleaseSpec:
         return ReleasePin(
             version=stated.release.version,
             lock_sha256=stated.release.lock_sha256,
-            units=Units(stated.workers, stated.enable),
+            units=stated.units(),
             python=stated.python,
             user=stated.user,
             group=stated.group,
@@ -600,8 +700,7 @@ def spec(block: Deploy, *, candidate: bool = False) -> ReleaseSpec:
         if stated.render is not None:
             refuse_two_sources(release / "config", stated)
             _ = run(_filled(filled(stated.render, release), {"units": directory}))
-            if stated.deploy_unit:
-                stated.deploy_unit.write(stated, directory)
+            write_units(stated, directory)
         else:
             static_units(release / "config", stated, directory)
 
@@ -690,20 +789,29 @@ def refuse_two_sources(folder: Path, block: Deploy) -> None:
     if static and rendered:
         raise Refused(
             "units/ and render cannot be combined. Please remove one. "
-            "deploy_unit is optional and can accompany either."
+            "deploy_unit, check_unit and timers are optional and can accompany either."
         )
-    if not (static or rendered or block.deploy_unit):
-        raise Refused("a deploy section must provide units/, render, or deploy_unit")
+    if not (static or rendered or block.written()):
+        raise Refused("a deploy section must provide units/, render, deploy_unit, check_unit, or timers")
+
+
+def write_units(block: Deploy, directory: Path) -> None:
+    """Add the units that the section asks this module for to those the product brings."""
+    for key, texts in block.written().items():
+        for name, text in texts.items():
+            file = directory / name
+            if file.exists():
+                raise Refused(f"deploy.{key} writes {name}, which the product also brings")
+            _ = file.write_text(text, encoding="utf-8")
 
 
 def static_units(folder: Path, block: Deploy, directory: Path) -> None:
-    """Write the units of a product without a `render` command to `directory`: its `units/` and `deploy_unit`."""
+    """Write the units of a product without a `render` command to `directory`: its `units/` and `written`."""
     refuse_two_sources(folder, block)
     if (folder / "units").is_dir():
         _ = shutil.copytree(folder / "units", directory)
-    if block.deploy_unit:
-        directory.mkdir(exist_ok=True)
-        block.deploy_unit.write(block, directory)
+    directory.mkdir(exist_ok=True)
+    write_units(block, directory)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -784,7 +892,7 @@ def _let_the_next_runs_be_short(block: Deploy, started: float) -> None:
             "folder": deploy_idle.folder_of(repository, live.source.branch, live.source.config.parent),
             "token": token,
             "files": files,
-            "units": [*live.workers, *live.enable] if runs else [],
+            "units": list(live.units().enabled) if runs else [],
             "health": [_filled(argv, values) for argv in live.health.commands] if runs else [],
             "report": _filled(live.health.report, values) if runs and live.health.report else None,
             "config": str(config),
@@ -883,7 +991,7 @@ def check(config: Path, block: Deploy) -> None:
         return refuse_two_sources(config.parent, block)
     with tempfile.TemporaryDirectory() as directory:
         static_units(config.parent, block, units := Path(directory) / "units")
-        Units(block.workers, block.enable).check(units, staged=block.release.staged)
+        block.units().check(units, staged=block.release.staged)
 
 
 def app_signing_works() -> None:
@@ -914,7 +1022,7 @@ def _component_coverage(deploys: Mapping[Path, Deploy], origins: set[str]) -> li
         block = deploys[folder]
         if block.release.staged:
             continue
-        for unit in sorted(set(block.enable) | set(block.workers)):
+        for unit in sorted(set(block.units().enabled)):
             wanted = {f"systemd:{unit}"}
             if unit.endswith(".timer"):
                 wanted.add(f"systemd:{unit[: -len('.timer')]}.service")
@@ -926,12 +1034,10 @@ def _component_coverage(deploys: Mapping[Path, Deploy], origins: set[str]) -> li
 
 
 def _unbuilt_units(folder: Path) -> list[str]:
-    """The unit names that a product brings as far as its files say: its `units/` and `deploy_unit`."""
+    """The unit names that a product brings as far as its files say: its `units/` and `written`."""
     names = {path.name for path in (folder / "units").glob("*")}
     with suppress(OSError, UnicodeError, Refused):
-        block = load(folder / "config.yaml", other_release=True)
-        if block.deploy_unit:
-            names |= {f"{block.product}-deploy.{suffix}" for suffix in ("service", "timer")}
+        names |= {name for texts in load(folder / "config.yaml", other_release=True).written().values() for name in texts}
     return sorted(names)
 
 
