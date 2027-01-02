@@ -42,15 +42,25 @@ class World:
         self.replies: dict[str, Any] = {"/users/acme": {"type": "Organization"}}
         self.found: dict[str, list[int]] = {"label": [], "created": []}
         self.cut: str | None = None
-        self.put("asks/rows", rows=[])
+        self.ask()
         self.grade()
+        self.day(1)
 
     def put(self, name: str, **document: object) -> None:
         body = json.dumps({"generated_utc": NOW.isoformat(), **document}).encode()
         boto3.client("s3").put_object(Bucket=BUCKET, Key=f"ops/checks/{name}.json", Body=body)
 
+    def ask(self, *rows: dict[str, Any], status: str = "ok", hours: float = 0) -> None:
+        self.put("asks/latest", status=status, ran_at=NOW.isoformat())
+        self.put("asks/rows", rows=rows, generated_utc=(NOW - timedelta(hours=hours)).isoformat())
+
+    def day(self, back: int, red: tuple[str, ...] | None = (), made: int | None = None, **figures: float) -> None:
+        name = (NOW - timedelta(days=back)).strftime("%A").lower()
+        self.put(f"workload/{name}", generated_utc=(NOW - timedelta(days=back if made is None else made)).isoformat(),
+                 rows=[{"figures": figures, "red": red}])
+
     def grade(self, *red: str, status: str = "attention", hours: float = 0) -> None:
-        self.put("health/latest", status=status, rows=[])
+        self.put("health/latest", status=status, ran_at=NOW.isoformat())
         self.put("health/rows", generated_utc=(NOW - timedelta(hours=hours)).isoformat(),
                  rows=[{"origin": name, "state": "attention", "detail": ""} for name in red]
                  + [{"origin": "w/fine.yml", "state": "ok", "detail": ""}])
@@ -78,7 +88,7 @@ class World:
         if url.path == "/search/issues":
             kind = "label" if "label:" in query["q"][0] else "created"
             if kind == "created":
-                assert query["q"][0].startswith("user:acme is:pr is:open draft:false -author:app/dependabot created:<=")
+                assert query["q"][0].startswith("org:acme is:pr is:open draft:false -author:app/dependabot created:<=")
             hits = [{"repository_url": "https://api.github.com/repos/acme/w", "number": number} for number in self.found[kind]]
             return {"items": hits, "total_count": len(hits), "incomplete_results": self.cut == kind}, ""
         name = query["ref"][0] if url.path.endswith("/activity") else url.path
@@ -134,13 +144,13 @@ def test_a_pull_request_that_gets_no_more_reviews_counts_or_anybody_can_take_one
 
 def test_what_is_done_or_comes_later_waits_for_the_owner(world: World) -> None:
     ask: dict[str, Any] = {"item": "w#1", "since": ago(47), "starts": None, "done": None}
-    world.put("asks/rows", rows=[ask, {**ask, "item": "w#2", "since": None}, {**ask, "done": ago(1), "since": ago(99)},
-                                 {**ask, "starts": ago(-5), "since": ago(99)}])
+    world.ask(ask, {**ask, "item": "w#2", "since": None}, {**ask, "done": ago(1), "since": ago(99)},
+                                 {**ask, "starts": ago(-5), "since": ago(99)})
     figures, findings = world.run()
     assert (figures[ASKS], findings) == (2, {})
-    world.put("asks/rows", rows=[{**ask, "since": ago(49)}])
+    world.ask({**ask, "since": ago(49)})
     assert world.run()[1] == {ASKS: "1 wait for the owner, oldest w#1 2 days"}
-    world.put("asks/rows", rows=[ask] * 6)
+    world.ask(*[ask] * 6)
     assert world.run()[1] == {ASKS: "6 wait for the owner, oldest w#1 47 h"}
 
 
@@ -160,39 +170,52 @@ def test_an_approval_of_an_older_version_or_of_today_counts_as_finished(world: W
 
 
 def test_a_file_that_turned_red_today_or_recovered_counts_as_red_for_a_second_day(world: World) -> None:
+    world.day(1, ("w/a.yml", "w/gone.yml"))
     world.grade("w/a.yml", "w/b.yml")
-    assert world.run()[0][RED] == 0
-    world.put("workload/red", rows=[{"origin": "w/a.yml", "since": ago(25)}, {"origin": "w/gone.yml", "since": ago(25)}])
     for _ in range(2):  # a second run of the day changes nothing
         figures, findings = world.run()
-        assert (figures[RED], findings) == (1, {RED: "1 of 2 red files since an earlier day, longest w/a.yml 25 h"})
+        assert (figures[RED], findings) == (1, {RED: "1 of 2 red files were red yesterday: w/a.yml"})
     world.grade("w/b.yml")
     assert world.run()[0][RED] == 0
-    world.grade("w/a.yml")  # it was green in between
-    assert world.run()[0][RED] == 0
 
 
-def test_yesterdays_figure_is_missing_or_is_that_of_another_day(world: World) -> None:
-    day = NOW.date()
-    world.put("workload/latest", status="ok", rows=[{"day": f"{day - timedelta(days=1)}", ASKS: 4.0}])
+def test_a_later_run_of_the_day_loses_what_an_earlier_one_read(world: World) -> None:
+    world.grade("w/a.yml")
+    world.pull(1, 2)
     _ = world.run()
-    assert "owner_asks: 0 wait for the owner; yesterday: 4;" in world.summary
-    assert world.summary.count("yesterday") == 1
-    world.put("workload/latest", status="ok", rows=[{"day": f"{day - timedelta(days=2)}", ASKS: 4.0}])
+    world.grade(status="error")
+    world.cut = "label"
     _ = world.run()
-    assert "yesterday" not in world.summary
+    body = boto3.client("s3").get_object(Bucket=BUCKET, Key=f"ops/checks/workload/{NOW:%A}.json".lower())["Body"].read()
+    (row,) = json.loads(body)["rows"]
+    assert row["red"] == ["w/a.yml"]
+    assert row["figures"] == {WAIT: pytest.approx(2, abs=0.1), ASKS: 0, UNMERGED: 0, RED: 0}
+
+
+def test_yesterdays_figure_is_lost_by_a_second_run_or_is_that_of_last_week(world: World) -> None:
+    world.day(1, owner_asks=4)
+    for _ in range(2):
+        _ = world.run()
+        assert "owner_asks: 0 wait for the owner; yesterday: 4;" in world.summary
+        assert world.summary.count("yesterday: ") == 1
+    world.day(1, made=8, owner_asks=4)
+    figures, findings = world.run()
+    assert "yesterday: " not in world.summary
+    assert (RED in figures, set(findings)) == (False, {RED})
 
 
 @pytest.mark.parametrize(("harm", "lost"), [
     (lambda world: setattr(world, "cut", "label"), {WAIT}),
     (lambda world: setattr(world, "cut", "created"), {UNMERGED}),
-    (lambda world: world.replies.pop("/users/acme"), {WAIT}),
+    (lambda world: world.replies.pop("/users/acme"), {WAIT, UNMERGED}),
     (lambda world: world.replies.pop("/repos/acme/w/pulls/1/reviews"), {WAIT, UNMERGED}),
     (lambda world: world.put("asks/rows", rows=None), {ASKS}),
-    (lambda world: world.put("asks/rows", rows=[], generated_utc="2026-01-01T00:00:00Z"), {ASKS}),
+    (lambda world: world.ask(status="error"), {ASKS}),
+    (lambda world: world.ask(hours=1), {ASKS}),
     (lambda world: world.grade(status="error"), {RED}),
-    (lambda world: world.grade(hours=27), {RED}),
-    (lambda world: world.put("workload/red", rows=None), {RED}),
+    (lambda world: world.grade(hours=1), {RED}),
+    (lambda world: world.day(1, None), {RED}),
+    (lambda world: world.day(1, "broken"), {RED}),
 ])
 def test_a_figure_that_cannot_be_read_is_zero_or_takes_the_others_with_it(world: World, harm: Any, lost: set[str]) -> None:
     world.pull(1, 1)
@@ -200,14 +223,6 @@ def test_a_figure_that_cannot_be_read_is_zero_or_takes_the_others_with_it(world:
     figures, findings = world.run()
     assert set(figures) == set(workload.EXPECTED) - lost
     assert set(findings) == lost
-
-
-def test_a_record_that_could_not_be_read_makes_a_red_file_new_again(world: World) -> None:
-    world.put("workload/red", rows=[{"origin": "w/a.yml", "since": ago(25)}])
-    world.grade(status="error")
-    _ = world.run()
-    world.grade("w/a.yml")
-    assert world.run()[0][RED] == 1
 
 
 def test_without_a_token_the_figures_from_github_are_zero(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
