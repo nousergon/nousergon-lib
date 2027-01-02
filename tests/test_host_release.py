@@ -3147,6 +3147,44 @@ def test_a_held_release_pruned_from_releases_is_still_refused(tmp_path: Path) ->
     assert not any("--render" in line for line in host.calls) and not (host.root / "releases" / B).exists()
 
 
+def _told(host: Host) -> str:
+    """What one failed run publishes."""
+    told: list[str] = []
+    assert deploy.main(host.config, publish=lambda status, summary: told.append(f"{status}: {summary}"), deployer=host.deployer()) == 1
+    return told[0]
+
+
+def test_a_repair_or_a_fault_is_forgotten_when_a_later_one_comes_before_it_was_published(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+
+    def refuse(*_: str) -> None:
+        raise OSError
+
+    (host.units_dir / host.timer).unlink()
+    assert deploy.main(host.config, publish=refuse, deployer=host.deployer()) == 1
+    for step in (" fetch ", " qualify"):
+        host.commit, host.fail = B, {step}
+        assert deploy.main(host.config, publish=refuse, deployer=host.deployer()) == 1
+    host.commit, host.fail = A, set()
+    told = _told(host).removeprefix("error: ").split("; ")
+    assert len(told) == 3 and told[0] == "deploy failed: qualification command 1 exited 1"
+    assert "deploy failed: CommandFailed" in told[1] and told[2].startswith(f"{A[:12]} reinstalled after ")
+    assert host.published() == ["ok"]
+
+
+@pytest.mark.parametrize("unreadable", ["bytes", "folder"])
+def test_notes_that_cannot_be_read_are_removed_untold_or_hide_a_new_fault(tmp_path: Path, unreadable: str) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+    notes = host.root / "problem.txt"
+    _ = notes.write_bytes(b"a worker \xff") if unreadable == "bytes" else notes.mkdir()
+    (host.units_dir / host.timer).unlink()
+    told = _told(host)
+    assert f"{A[:12]} reinstalled after " in told and "problem.txt cannot be read: " in told
+    assert "problem.txt cannot be read: " in _told(host) and (notes.is_dir() or notes.read_bytes() == b"a worker \xff")
+
+
 @pytest.mark.parametrize("busy", [3, 99], ids=["answers in time", "never answers"])
 def test_a_running_worker_too_busy_to_answer_once_fails_the_deploy_job(tmp_path: Path, busy: int) -> None:
     host = Host(tmp_path)
