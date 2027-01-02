@@ -5,6 +5,7 @@
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -3145,6 +3146,59 @@ def test_a_held_release_pruned_from_releases_is_still_refused(tmp_path: Path) ->
     shutil.rmtree(host.root / "releases" / B)
     assert host.deploy() == ("error", "0", A)
     assert not any("--render" in line for line in host.calls) and not (host.root / "releases" / B).exists()
+
+
+def _told(host: Host) -> str:
+    """What one failed run publishes."""
+    told: list[str] = []
+    assert deploy.main(host.config, publish=lambda status, summary: told.append(f"{status}: {summary}"), deployer=host.deployer()) == 1
+    return told[0]
+
+
+@pytest.mark.parametrize("step", [" fetch ", "pip", "--render", " qualify"])
+@pytest.mark.parametrize("watch", [0, 3600])
+def test_a_next_release_that_cannot_be_had_leaves_the_running_one_broken_or_hides_what_was_repaired(
+    tmp_path: Path, step: str, watch: int
+) -> None:
+    host = _upgraded(tmp_path, watch_seconds=watch)
+    running, host.bad = host.commit, set()
+    (host.units_dir / host.timer).unlink()
+    host.commit, host.lock, host.fail = "c" * 40, b"lock-3", {step}
+    assert re.fullmatch(rf"error: deploy failed: [^;]*exited 1; {running[:12]} had to be reinstalled: [^;]*", _told(host))
+    assert (host.units_dir / host.timer).is_symlink() and (host.root / "current").resolve().name == running
+
+    (host.units_dir / host.timer).unlink()
+    host.fail |= {"daemon-reload"}
+    assert re.match(rf"error: (deploy failed: )?[^;]*exited 1; {running[:12]} could not be reinstalled: CommandFailed", _told(host))
+
+
+@pytest.mark.parametrize("step", [" fetch ", " qualify"])
+def test_an_activation_that_was_cut_short_stays_open_or_its_fault_untold_when_the_next_release_cannot_be_had(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    host = Host(tmp_path)
+    _ = host.deploy()
+    host.commit = B
+
+    def cut_short(*_: object) -> float:
+        raise KeyboardInterrupt
+
+    def stop_during_activation() -> None:
+        with monkeypatch.context() as patched:
+            patched.setattr(deploy.Deployer, "prove", cut_short)
+            with pytest.raises(KeyboardInterrupt):
+                _ = host.deploy()
+        assert deploy.Activation.read(host.root) is not None
+
+    stop_during_activation()
+    host.commit, host.fail = "c" * 40, {step}
+    assert "exited 1" in _told(host)
+    assert deploy.Activation.read(host.root) is None and (host.root / "current").resolve().name == B
+
+    host.commit, host.fail = "d" * 40, set()
+    stop_during_activation()
+    host.commit, host.fail = "e" * 40, {step, "daemon-reload"}
+    assert re.search(r"exited 1; .*rollback.*CommandFailed", _told(host))
 
 
 @pytest.mark.parametrize("busy", [3, 99], ids=["answers in time", "never answers"])
