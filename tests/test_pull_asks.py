@@ -551,7 +551,8 @@ def add_unlabelled(replies: Replies, number: int, body: str, **changes: object) 
 
 
 def test_a_merge_that_is_left_to_the_owner_without_the_label_is_missing_from_his_list_in_silence(github: Replies) -> None:
-    add_unlabelled(github, 2, f"Text\r\n{OWNERS}\r\n")
+    # Markdown that looks like the start of a comment or of code must not hide the ask behind it.
+    add_unlabelled(github, 2, f"```html\r\n<!--\r\n  ```\r\n{OWNERS}\r\n")
     add_unlabelled(github, 3, "Merge: owner, red line 3 (who may merge)")
     assert pull_asks.main(ARGS) == 3
     assert [row["item"] for row in published("rows")["rows"]] == ["widgets#1"]
@@ -559,10 +560,10 @@ def test_a_merge_that_is_left_to_the_owner_without_the_label_is_missing_from_his
 
 
 @pytest.mark.parametrize(("body", "changes"), [
-    ("He wrote `Merge: Brian` there.", {}), (f"```\n{OWNERS}\n```\nMerge: auto", {}), (f"<!-- {OWNERS} -->", {}),
+    ("He wrote `Merge: Brian` there.", {}), (f"<!-- {OWNERS} -->", {}),
     (OWNERS, {"draft": True}), (OWNERS, {"labels": [{"name": "ask:merge"}]}), (OWNERS, {"state": "closed"}),
 ])
-def test_an_example_of_the_line_or_a_late_search_calls_for_a_label(github: Replies, body: str, changes: Replies) -> None:
+def test_a_quotation_of_the_line_or_a_late_search_calls_for_a_label(github: Replies, body: str, changes: Replies) -> None:
     add_unlabelled(github, 2, body, **changes)
     assert pull_asks.main(ARGS) == 0
 

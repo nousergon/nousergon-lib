@@ -71,9 +71,9 @@ STEP = re.compile(r"^Your step:[ \t]*(\S.{0,299})$", re.MULTILINE)
 HOLDS = re.compile(r"^Holds up:[ \t]*(\S.{0,299})$", re.MULTILINE)
 COMMAND = re.compile(r"^Your command:[ \t]*`?([^\s`][^`\n]*?)`?[ \t]*$", re.MULTILINE)
 LINK = re.compile(r"^Your link:[ \t]*(https://\S+)[ \t]*$", re.MULTILINE)
-#: The line that leaves a merge to the owner, as the change-control policy writes it. A fenced example of it says nothing.
+#: The line that leaves a merge to the owner, as the change-control policy writes it. It is looked for in the text as it is written,
+#: also in code and hidden comments: an example of it that is named for nothing is seen at once, and a hidden ask never is.
 OWNER_MERGES = re.compile(r"^[ \t]*Merge: (?:Brian|owner)\b", re.MULTILINE)
-FENCED = re.compile(r"^(```+|~~~+).*?(?:^\1|\Z)", re.MULTILINE | re.DOTALL)
 #: These results of a pull request are counted and not named: nobody waits for the first, and the second is parked on purpose.
 GONE, DRAFT = "no longer open or labelled", "draft"
 ADDRESS = re.compile(r"https://github\.com/(?P<repo>[^/\s]+/[^/\s]+)/(?:pull|issues)/(?P<number>[1-9][0-9]*)")
@@ -236,7 +236,7 @@ def _unlabelled(get: Get, owner: str, label: str) -> Iterator[str]:
     for repo, number in _pulls(get, owner, f'draft:false -label:"{label}" ("Merge: Brian" OR "Merge: owner") in:body'):
         pull = _Pull.model_validate(get(f"/repos/{repo}/pulls/{number}")[0])
         if (pull.state == "open" and not pull.draft and label not in {one.name for one in pull.labels}
-                and OWNER_MERGES.search(FENCED.sub("", _plain(pull.body)))):
+                and OWNER_MERGES.search(pull.body or "")):
             yield _item(repo, number)
 
 
