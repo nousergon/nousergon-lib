@@ -77,6 +77,14 @@ def test_a_value_cannot_become_another_option(asked):
     assert (asked.args.config, asked.args.head, asked.args.title) == ("app.yaml", "--config=other.yaml", "--draft")
 
 
+def test_a_caller_of_the_merging_function_or_a_lead_starts_a_pass_over_the_approvals(asked, monkeypatch):
+    passed = {"outcome": "ok", "step": "approvals"}
+    monkeypatch.setattr(agent_pr_lambda.owner_approval, "confirm", lambda: passed)
+    assert agent_pr_lambda.handler({"action": "approvals"}, CONTEXT) == passed
+    monkeypatch.setenv("AGENT_PR_ALIASES", '{"$LATEST": {"commands": ["push", "open", "merge"]}}')
+    assert agent_pr_lambda.handler({"action": "approvals"}, CONTEXT)["reason"] == "not_for_this_caller"
+
+
 @pytest.mark.parametrize(("alias", "answered"), [("leads", ["push", "open"]), ("other", []), ("$LATEST", ["push", "open", "merge"])])
 def test_a_caller_that_may_only_push_and_open_merges(asked, monkeypatch, alias, answered):
     monkeypatch.setenv("AGENT_PR_ALIASES", '{"leads": {"commands": ["push", "open"], "branches": ["claude/", "fix"]}}')

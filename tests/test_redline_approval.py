@@ -20,8 +20,8 @@ def _git(root: Path, *args: str) -> str:
     return subprocess.run([*git_command(root), *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
-def _vote(state: str, commit: str, login: str | None = OWNER) -> dict[str, Any]:
-    return {"user": login and {"login": login}, "state": state, "commit_id": commit}
+def _vote(state: str, commit: str, login: str | None = OWNER, number: int = 1) -> dict[str, Any]:
+    return {"id": number, "user": login and {"login": login}, "state": state, "commit_id": commit}
 
 
 def _said(body: str, login: str | None = OWNER, app: object = None, edited: str = "T1") -> dict[str, Any]:
@@ -186,10 +186,32 @@ def test_a_change_that_the_reviewer_refused_is_stuck_although_the_owner_approves
 def test_a_red_line_lands_with_only_one_of_its_two_votes(github: GitHub, capsys: pytest.CaptureFixture[str]) -> None:
     owner, judge = _said(f"approve {github.heads[2]}"), _vote("APPROVED", github.heads[2], "judge[bot]")
     github.pull_request(2)
+    button, seen = _vote("APPROVED", github.heads[2], number=5), _said(approval.counts(5, github.heads[2]), "judge[bot]")
     for said, votes, expected in (([], [], "needs_review"), ([owner], [], "needs_review"), ([], [judge], "needs_approval"),
-                                  ([owner], [judge], "approved")):
+                                  ([], [judge, button], "needs_approval"), ([seen], [button], "needs_review"),
+                                  ([seen], [judge, button], "approved"), ([owner], [judge], "approved")):
         github.comments, github.reviews = said, votes
         assert _run(capsys, "--reviewer", "judge[bot]") == (int(expected != "approved"), [(2, expected)])
+
+
+@pytest.mark.parametrize(("votes", "comment", "expected"), [
+    ([("APPROVED", "head", OWNER, 5)], _said("Approval 5 of head counts.\n\nWhy.", BOT, app={"slug": "bot"}), True),
+    ([("CHANGES_REQUESTED", "head", OWNER, 4), ("APPROVED", "head", OWNER, 5)], _said("Approval 5 of head counts.", BOT), True),
+    ([("APPROVED", "head", OWNER, 5), ("CHANGES_REQUESTED", "head", OWNER, 6)], _said("Approval 5 of head counts.", BOT), False),
+    ([("DISMISSED", "head", OWNER, 5), ("APPROVED", "head", OWNER, 6)], _said("Approval 5 of head counts.", BOT), False),
+    ([("APPROVED", "old", OWNER, 5)], _said("Approval 5 of old counts.", BOT), False),
+    ([("APPROVED", "old", OWNER, 5)], _said("Approval 5 of head counts.", BOT), False),
+    ([("APPROVED", "head", "else", 5)], _said("Approval 5 of head counts.", BOT), False),
+    ([("APPROVED", "head", OWNER, 5)], _said("Approval 5 of head counts.", OWNER), False),
+    ([("APPROVED", "head", OWNER, 5)], _said("Approval 5 of head counts.", BOT, edited="T2"), False),
+    ([("APPROVED", "head", OWNER, 5)], _said("Quote:\nApproval 5 of head counts.", BOT), False),
+])
+def test_a_review_that_the_app_did_not_confirm_or_the_owner_took_back_approves(
+        votes: list[tuple[str, str, str, int]], comment: dict[str, Any], expected: bool) -> None:
+    def get(path: str) -> tuple[object, str]:
+        return ([_vote(*vote) for vote in votes] if "/reviews" in path else [comment]), ""
+
+    assert approval.owner_approved(get, "o/r", 1, "head", OWNER, [BOT]) is expected
 
 
 def test_a_merge_group_checks_every_pull_request_it_would_land(

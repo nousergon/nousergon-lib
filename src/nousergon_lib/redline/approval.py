@@ -10,8 +10,9 @@ per pull request: its number and head, the ``result`` and the findings.
 - ``reviewed``: not a red line, and ``--reviewer`` approved it at this exact head.
 - ``needs_review``: ``--reviewer`` hasn't. :func:`~nousergon_lib.merge_policy.review_required` says which change
   needs it; a red line does too, and the owner is asked after it.
-- ``approved``: ``--approver`` approved it at this exact head, with a comment ``approve SHA``. Without a red line that
-  takes the place of the review, so a refused change isn't stuck; a red line needs both.
+- ``approved``: ``--approver`` approved it at this exact head, with GitHub's Approve button in a browser or with a
+  comment ``approve SHA``. Without a red line that takes the place of the review, so a refused change isn't stuck; a
+  red line needs both.
 - ``needs_approval``: a red line without that. A new commit needs a new approval.
 - ``unreadable``: the event or GitHub's answer could not be read, so nobody knows whether it was approved.
 
@@ -21,10 +22,13 @@ the pull request's own text says so (:func:`~nousergon_lib.redline.declared`).
 Exit 0 when every result is ``ordinary``, ``reviewed`` or ``approved``, else 1. ``--report`` prints the same and always
 exits 0: use it to see what the check would stop.
 
-The approval is a comment and no review, because GitHub says of a comment whether an App wrote it for the
-approver, and because nobody may review a pull request that was opened with their own login. A comment that an
-App wrote or that was edited is no approval: somebody else may have written its words. A program that holds the
-approver's own login still looks like them. A comment starts no check: run this one again after it.
+GitHub doesn't say of a review whether a program sent it with the approver's login. Its audit log does, and this check
+can't read that. So a review of the approver counts once the App ``--reviewer`` has written :func:`counts` about it,
+which :mod:`nousergon_lib.owner_approval` does after it has looked the review up in the log. It stops to count when the
+approver dismisses it or asks for changes later.
+
+Of a comment GitHub says whether an App wrote it for the approver. One that an App wrote or that was edited is no
+approval: somebody else may have written its words. The comment goes when approvals by button have proven themselves.
 """
 
 from __future__ import annotations
@@ -59,6 +63,7 @@ class _User(BaseModel):
 
 
 class Review(BaseModel):
+    id: int = 0
     #: None: the account no longer exists.
     user: _User | None
     state: str
@@ -120,6 +125,36 @@ def said_yes(comments: Iterable[Comment], head: str, approver: str) -> bool:
     """Whether ``approver``'s login wrote ``approve`` and exactly this commit, not through an App, and unedited since."""
     return any(c.user is not None and c.user.login == approver and c.performed_via_github_app is None
                and c.created_at == c.updated_at and c.body.strip().lower() == f"approve {head}" for c in comments)
+
+
+def counts(review: int, head: str) -> str:
+    """The first line of the App's comment that lets the owner's review of ``head`` count."""
+    return f"Approval {review} of {head} counts."
+
+
+def said_by(comments: Iterable[Comment], app: str) -> dict[str, str]:
+    """When ``app`` wrote each first line of a comment that nobody has edited since."""
+    return {c.body.split("\n", 1)[0].strip(): c.created_at for c in comments
+            if c.user is not None and c.user.login == app and c.created_at == c.updated_at}
+
+
+def owner_approved(get: Get, repo: str, number: int, head: str, approver: str, apps: Iterable[str]) -> bool:
+    """Whether ``approver`` approved exactly ``head``: with a comment of their own, or with a review that one of ``apps``
+    says counts and that they haven't taken back since."""
+    comments = list(comments_of(get, repo, number))
+    if said_yes(comments, head, approver):
+        return True
+    lines = {line for app in apps for line in said_by(comments, app)}
+    if not any(line.endswith(f" of {head} counts.") for line in lines):
+        return False
+    yes = False
+    for vote in reviews_of(get, repo, number):
+        if vote.user is not None and vote.user.login == approver:
+            if vote.state == "CHANGES_REQUESTED":
+                yes = False
+            elif vote.state == "APPROVED" and vote.commit_id == head and counts(vote.id, head) in lines:
+                yes = True
+    return yes
 
 
 def approved(reviews: Iterable[Review], head: str, reviewer: str) -> bool:
@@ -205,12 +240,15 @@ def judge(pull: Tested, get: Get, root: Path, repo: str, approver: str, reviewer
     found += [f"red line {line}: the pull request's own text says so" for line in sorted(declared(now.body or ""))]
     complexity = complexity_at(answer, lambda path: get(f"/repos/{repo}/{path}")[0])
     needs = reviewer is not None and review_required(complexity, red_line=bool(found))
+
+    def owner() -> bool:
+        return owner_approved(get, repo, pull.number, pull.head, approver, [reviewer] if reviewer else [])
+
     if reviewer is not None and needs and not approved(reviews_of(get, repo, pull.number), pull.head, reviewer):
-        owner = not found and said_yes(comments_of(get, repo, pull.number), pull.head, approver)
-        return "approved" if owner else "needs_review", found
+        return "approved" if not found and owner() else "needs_review", found
     if not found:
         return "reviewed" if needs else "ordinary", found
-    return "approved" if said_yes(comments_of(get, repo, pull.number), pull.head, approver) else "needs_approval", found
+    return "approved" if owner() else "needs_approval", found
 
 
 def main(argv: Sequence[str] | None = None) -> int:

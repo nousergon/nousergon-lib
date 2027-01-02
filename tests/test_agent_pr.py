@@ -17,6 +17,7 @@ import pytest
 
 from nousergon_lib import agent_pr, github_app, issue_rules
 from nousergon_lib.principles_review import git_command
+from nousergon_lib.redline.approval import counts
 from tests.test_merge_policy import dependabots
 
 BODY = "Fixes it.\n"
@@ -338,6 +339,9 @@ def _red_line_with_its_review(case, monkeypatch) -> None:
 def test_a_red_line_that_the_owner_approved_is_refused(case, monkeypatch):
     _red_line_with_its_review(case, monkeypatch)
     case.github.comments = [_approval(case)]
+    assert case.run("merge")["state"] == "merged"
+    case.github.reviews.append({"id": 5, "user": _user("owner"), "state": "APPROVED", "commit_id": case.head})
+    case.github.comments = [_approval(case, "judge[bot]", body=counts(5, case.head))]
     assert case.run("merge")["state"] == "merged"
     monkeypatch.delenv("AGENT_PR_APPROVER")
     assert case.run("merge")["reason"] == "red_line_needs_a_person"
