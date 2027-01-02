@@ -32,8 +32,8 @@ class FakeGitHub:
         name = path.removeprefix("/repos/example/config/")
         if path.startswith("/repos/example/product/releases"):
             if self.releases is not None:
-                return [] if "page=1" not in path else list(self.releases)
-            return [] if "page=1" not in path else [
+                return [] if not path.endswith("&page=1") else list(self.releases)
+            return [] if not path.endswith("&page=1") else [
                 {"tag_name": "v1.0.1", "draft": False, "prerelease": False, "published_at": "2026-12-23T00:00:00Z",
                  "assets": [{"name": name, "digest": f"sha256:{hashlib.sha256(NEW).hexdigest()}"}
                             for name in self.assets]},

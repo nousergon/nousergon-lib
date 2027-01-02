@@ -164,7 +164,7 @@ def test_a_lock_without_a_digest_or_with_the_right_digest_is_accepted(
     assert (line["outcome"], line["newest"]) == ("opened", "1.0.1")
 
 
-def test_a_pin_only_on_the_second_page_reads_both_pages_and_uses_the_first_newer_release_time(
+def test_all_pages_are_read_and_the_first_newer_release_sets_the_time(
         tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     pages = {
         1: [github_release("product-v1.0.2", "2026-12-23T05:00:00Z", digest=f"sha256:{sha(NEW)}")],
@@ -175,19 +175,7 @@ def test_a_pin_only_on_the_second_page_reads_both_pages_and_uses_the_first_newer
     line, _ = outcome(tmp_path, github, capsys)
     assert (line["outcome"], line["reason"], line["newest"], line["behind_hours"]) == (
         "failed", "behind_too_long", "1.0.2", 78.0)
-    assert github.release_pages() == [1, 2]
-
-
-def test_a_pin_on_the_first_page_does_not_read_the_second(
-        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    pages = {1: [
-        github_release("product-v1.0.1", "2026-12-23T05:00:00Z", digest=f"sha256:{sha(NEW)}"),
-        github_release("product-v1.0.0", "2026-12-01T00:00:00Z"),
-    ]}
-    github = FakeGitHub(pages)
-    line, _ = outcome(tmp_path, github, capsys)
-    assert line["outcome"] == "opened"
-    assert github.release_pages() == [1]
+    assert github.release_pages() == [1, 2, 3]
 
 
 def test_no_published_release_at_all_is_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

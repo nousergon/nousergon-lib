@@ -52,8 +52,22 @@ def test_a_release_that_could_be_another_one_tomorrow_is_taken_or_passed_over_in
     ([release("1.1", 13)], None, "no_release_before_this_period"),
     ([release("1.1", draft=True), release("1.1", prerelease=True), release("1.1rc1")], None, "no_published_release"),
     ([], "1.1", "no_published_release"),
+    ([release("1.1.9"), release("1.1.8"), release("1.2")], "1.1.8", "1.2"),  # GitHub lists another line first
+    ([release("1.2.0")], "1.2.post1", "only_older_releases_than_the_running_one"),  # 1.2.0 is 1.2
 ])
 def test_the_host_goes_back_or_runs_ahead_by_itself(listed: list[dict[str, Any]], running: str | None, found: str) -> None:
     assert find(listed, running=running) == found
-    if running:
-        assert find(listed, running=running, page=1) == found  # the running release is on a later page
+    assert find(listed, running=running, page=1) == found  # each on its own page
+
+
+@pytest.mark.parametrize("changes", [
+    {"draft": None}, {"prerelease": "no"}, {"tag_name": 1.3}, {"published_at": None}, {"published_at": "today"},
+    {"published_at": "2030-03-01T01:00:00"},
+])
+def test_an_answer_that_does_not_say_what_was_published_is_read_as_a_release_or_as_none(changes: dict[str, object]) -> None:
+    assert find([release("1.3", **changes), release("1.2")]) == "answer_malformed"
+
+
+def test_a_list_that_github_cuts_short_is_taken_for_the_whole_one() -> None:
+    listed = [release(f"1.{number}") for number in range(newest_release.MAX_RELEASE_PAGES)]
+    assert find(listed, page=1) == "more_releases_than_github_lists"

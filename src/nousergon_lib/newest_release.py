@@ -15,15 +15,15 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from datetime import datetime
 from fnmatch import fnmatchcase
 from typing import Final, NamedTuple, cast
 
 from nousergon_lib.host_release import Refused
 
-#: A backstop on release pages read to find the running release: 1,000 releases.
-MAX_RELEASE_PAGES: Final = 10
+#: GitHub lists the first 10,000 releases of a repository and no more, so a longer list has no known newest version.
+MAX_RELEASE_PAGES: Final = 100
 RELEASE_LINE: Final = re.compile(r"^(?P<lead>[ \t]*release:[ \t]*)(?P<body>\{.*?\})[ \t]*$", re.MULTILINE)
 #: PEP 440 post releases only: digits and dots, then optionally `.post` and a number. Other PEP 440 forms
 #: (pre-releases, dev releases, local versions) are refused.
@@ -52,7 +52,7 @@ def version_key(version: str) -> tuple[tuple[int, ...], int]:
     found = VERSION.fullmatch(version)
     if not found:
         raise Failed("version_not_numeric")
-    release = tuple(int(part) for part in found["release"].split("."))
+    release = tuple(int(part) for part in re.sub(r"(\.0+)+$", "", found["release"]).split("."))  # PEP 440: 1.2.0 is 1.2
     post = found["post"]
     return release, int(post) if post is not None else -1
 
@@ -70,9 +70,13 @@ def rows(value: object) -> list[Json]:
 
 
 def when(value: object) -> datetime:
-    if not isinstance(value, str):
+    try:
+        moment = datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        moment = None
+    if moment is None or moment.tzinfo is None:
         raise Failed("answer_malformed")
-    return datetime.fromisoformat(value)
+    return moment
 
 
 def matches_version(version: str, pattern: str | None) -> bool:
@@ -90,20 +94,24 @@ def github_release_repo(template: str, package: str) -> tuple[str, re.Pattern[st
     return found[1], re.compile(re.escape(before) + r"(?P<version>.+)" + re.escape(after))
 
 
-def published(get: Get, template: str, package: str, pattern: str | None,
-              enough: Callable[[Mapping[str, Json]], bool]) -> dict[str, Json]:
-    """The published releases whose version matches, newest pages first, by version, until they are ``enough``."""
+def published(get: Get, template: str, package: str, pattern: str | None) -> dict[str, Json]:
+    """Every published release whose version matches, by version. It reads all pages, because GitHub does not list
+    releases by version: the newest can stand behind many of an older line."""
     repo, tag = github_release_repo(template, package)
     found: dict[str, Json] = {}
     for page in range(1, MAX_RELEASE_PAGES + 1):
         listed = rows(get(f"/repos/{repo}/releases?per_page=100&page={page}"))
-        for release in listed:
-            match = tag.fullmatch(str(release.get("tag_name")))
-            if release.get("draft") or release.get("prerelease") or not match or not matches_version(match["version"], pattern):
-                continue
-            found[match["version"]] = release
-        if not listed or enough(found):
+        if not listed:
             break
+        for release in listed:
+            name, flags = release.get("tag_name"), (release.get("draft"), release.get("prerelease"))
+            if not isinstance(name, str) or not all(isinstance(flag, bool) for flag in flags):
+                raise Failed("answer_malformed")
+            match = tag.fullmatch(name)
+            if not any(flags) and match and matches_version(match["version"], pattern):
+                found[match["version"]] = release
+    else:
+        raise Failed("more_releases_than_github_lists")
     if not found:
         raise Failed("no_published_release")
     return found
@@ -121,15 +129,8 @@ def find(get: Get, template: str, package: str, lock_asset: str, *, pattern: str
     """The newest release published up to ``before``, or the running one if that is newer. ``running`` is the version
     that is installed."""
 
-    def in_time(releases: Mapping[str, Json]) -> list[str]:
-        return [version for version, release in releases.items() if when(release.get("published_at")) <= before]
-
-    def enough(releases: Mapping[str, Json]) -> bool:
-        return bool(in_time(releases)) and (
-            running is None or any(version_key(version) <= version_key(running) for version in releases))
-
-    releases = published(get, template, package, pattern, enough)
-    possible = in_time(releases)
+    releases = published(get, template, package, pattern)
+    possible = [version for version, release in releases.items() if when(release.get("published_at")) <= before]
     if running is not None and running in releases:
         possible.append(running)
     if not possible:

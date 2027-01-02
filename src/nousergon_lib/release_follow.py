@@ -172,8 +172,7 @@ def sha256(data: bytes) -> str:
 
 def newest_github(github: GitHub, deploy: host_deploy.Deploy, fetch: Fetch, *, pattern: str | None = None) -> Newest:
     pinned = version_key(deploy.release.version)
-    releases = published(github.get, deploy.release_url_template, deploy.package, pattern,
-                         lambda found: any(version_key(version) <= pinned for version in found))
+    releases = published(github.get, deploy.release_url_template, deploy.package, pattern)
     version = max(releases, key=version_key)
     asset = asset_of(releases[version], deploy.lock_asset)
     lock = fetch(release_asset_url(deploy.release_url_template, deploy.package, version, deploy.lock_asset))
