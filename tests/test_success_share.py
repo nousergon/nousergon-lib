@@ -297,6 +297,31 @@ def test_missing_data_never_reads_as_healthy(days, state):
     assert _grade(*days).state == state
 
 
+FINE, BROKEN = Counts(due=1, good=1), Counts(due=1, bad=1)
+
+
+@pytest.mark.parametrize("source, newest, state", [
+    ("timer", [BROKEN, FINE, FINE], "ok"),
+    ("timer", [FINE, BROKEN, FINE], "attention"),
+    ("timer", [BROKEN, FINE, Counts(due=1)], "attention"),  # a run without a result
+    ("timer", [BROKEN, Counts(due=24, good=24), Counts(due=24, good=23)], "attention"),  # as well
+    ("timer", [BROKEN, None, FINE], "attention"),  # a day that was not read
+    ("timer", [BROKEN, Counts(due=1, good=1, whole=False), FINE], "attention"),  # the journal holds only a part of the day
+    ("timer", [BROKEN, Counts(), Counts()], "attention"),  # nothing ran since
+    ("workflow", [BROKEN, FINE, FINE], "attention"),  # GitHub doesn't say which day a late run belongs to
+])
+def test_a_broken_job_or_one_nobody_can_judge_looks_repaired(monkeypatch, source, newest, state):
+    days = {day: counts for day, counts in zip(D, newest) if counts is not None}
+    monkeypatch.setattr(success_share, "_read", lambda *_: ("daily", days))
+    config = success_share.Config.model_validate({
+        "check_id": "success-share", "bucket": "example-bucket", "cadence_minutes": 1440, "grace_minutes": 60, "target": 0.99, "window_days": 3,
+        "recent_days": 2, "components": {"report": {"owner": "reports", **(
+            {"timer": "report.timer"} if source == "timer" else {"repository": "acme/widgets", "workflow": "links.yml"})}}})
+    [found] = success_share.measure(config, 3, False, T0 + 3 * DAY + HOUR)
+    assert found.state == state
+    assert ("repaired" in found.detail) is (state == "ok")
+
+
 @given(st.lists(st.builds(Counts, due=st.integers(0, 300), good=st.integers(0, 300), bad=st.integers(0, 9)), min_size=1, max_size=9))
 def test_nothing_short_of_every_run_reads_as_100_percent(days):
     result = _grade(*days)

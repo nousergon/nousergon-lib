@@ -39,6 +39,11 @@ A run that the end of its boot cut off failed.
 - ``attention``: it misses the target whatever the missing ones did.
 - ``unknown``: anything else, with a day that was not measured, or with nothing measured.
 
+One failed run of a daily timer keeps the share below 99% for ``window_days``, long after its repair, and nobody can do anything
+about it. With ``recent_days`` set, such a timer is ``ok`` again, and its detail says both, once each of those last days was read
+whole and every run due on it finished correctly. That takes a short window next to the long one, as Google's SRE workbook does
+for alerts on a service's target. It is for timers only: GitHub names no due time, so a workflow's single day can't be judged.
+
 Counting starts with a component's first run. The day a schedule changes, only the runs found are
 counted, not those that should have been. ``--days`` (default 3) is how many finished days each run
 reads again, so a rerun later than that is not seen; after a longer outage, start the unit once
@@ -170,6 +175,9 @@ class Config(CheckSettings):
     #: The one place the target is written.
     target: Annotated[float, Field(gt=0, le=1)]
     window_days: Annotated[int, Field(ge=1, le=366)] = 28
+    #: The short window, for timers. At least as long as the timer's own interval, or it holds no run. Each run of the check reads
+    #: it again, so it has the limit of ``--days``.
+    recent_days: Annotated[int, Field(ge=1, le=31)] | None = None
     components: dict[Name, Component] = Field(min_length=1)
     #: ``fnmatch`` patterns of the files that releases install; ``*`` crosses folders. Empty turns this part off.
     releases: list[Annotated[str, StringConstraints(min_length=1)]] = Field(default_factory=list)
@@ -185,6 +193,8 @@ class Config(CheckSettings):
 
     @model_validator(mode="after")
     def _excused_need_releases(self) -> Config:
+        if self.recent_days is not None and self.recent_days >= self.window_days:
+            raise ValueError("recent_days must be shorter than window_days")
         if self.not_counted and not self.releases:
             raise ValueError("not_counted needs releases: without them nothing is known to be installed")
         if UNDECLARED in self.components:
@@ -614,6 +624,15 @@ def grade(rows: Mapping[date, Row], target: float, window: Sequence[date]) -> Gr
     return Grade(state, good * 10_000 // total / 100, good, bad, missing, rerun, unmeasured)
 
 
+def repaired(read: Days, recent: Sequence[date]) -> bool:
+    """Whether every run due on each of the ``recent`` days finished correctly, and at least one was due. Pure.
+
+    ``read`` is what this run has just read of a timer: a stored day doesn't say whether its record was whole.
+    """
+    days = [read.get(day, Counts(whole=False)) for day in recent]
+    return any(day.due for day in days) and all(day.whole and not day.bad and day.good == day.due for day in days)
+
+
 def _describe(result: Grade, target: float, owner: str) -> str:
     if result.share is None:
         return f"no run found yet; owner {owner}"
@@ -679,6 +698,7 @@ def measure(config: Config, days: int, publish: bool, now: datetime) -> list[Mea
     """Read the newest ``days`` finished days, store them, then grade every component over the window."""
     run_id = os.environ.get("INVOCATION_ID", "")
     end = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    days = max(days, config.recent_days or 0)
     read: dict[str, tuple[str, Days]] = {}
     failed: dict[str, str] = {}
     for name, component in config.components.items():
@@ -696,6 +716,9 @@ def measure(config: Config, days: int, publish: bool, now: datetime) -> list[Mea
     for name, component in config.components.items():
         result = grade(rows[name], config.target, window)
         state, detail = result.state, _describe(result, config.target, component.owner)
+        if (state == "attention" and config.recent_days is not None and component.timer is not None and name in read
+                and repaired(read[name][1], window[-config.recent_days:])):
+            state, detail = "ok", f"{detail}; repaired: every run of the last {config.recent_days} days finished correctly"
         if name in failed:
             state, detail = "unknown", f"its record could not be read: {failed[name]}; {detail}"
         measured.append(Measurement(key=name, state=state, detail=detail, observed_at=now, max_age=MAX_AGE, final_at=end))
