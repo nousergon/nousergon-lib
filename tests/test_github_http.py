@@ -12,6 +12,8 @@ import io
 import socket
 import urllib.error
 import urllib.request
+import urllib.response
+from email.message import Message
 
 import pytest
 
@@ -313,3 +315,57 @@ def test_a_write_that_github_certainly_did_not_do_is_sent_again(
     with gh.safe_urlopen(_req(method=method)) as resp:
         assert resp.status == 200
     assert len(calls) == 2
+
+
+def _redirected(monkeypatch: pytest.MonkeyPatch, to: str, first: int = 1) -> list[tuple[str, str | None]]:
+    """The real opener over a network that redirects the first ``first`` requests for ``_URL`` to ``to``."""
+    seen: list[tuple[str, str | None]] = []
+
+    def https_open(_self: object, req: urllib.request.Request) -> urllib.response.addinfourl:
+        seen.append((req.full_url, req.get_header("Authorization")))
+        headers = Message()
+        status = 200
+        if req.full_url == _URL:
+            headers["Location"], status = to, 302
+        elif len(seen) <= 2 * first - 2:
+            status = 502
+        answer = urllib.response.addinfourl(io.BytesIO(b"{}"), headers, req.full_url, status)
+        answer.msg = "answer"  # type: ignore[attr-defined]
+        return answer
+
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", https_open)
+    return seen
+
+
+@pytest.mark.parametrize(("to", "token"), [
+    ("https://storage.example.com/a.zip", None),
+    ("https://api.github.com.example.com/a.zip", None),
+    ("https://api.github.com:8443/a.zip", None),
+    ("https://api.github.com/repositories/1/pulls/1/files", "Bearer x"),
+    ("https://API.github.com:443/repositories/1", "Bearer x"),
+    ("/repositories/1", "Bearer x"),
+])
+def test_a_redirect_to_another_host_does_not_get_the_token(
+        monkeypatch: pytest.MonkeyPatch, to: str, token: str | None) -> None:
+    seen = _redirected(monkeypatch, to)
+    with gh.safe_urlopen(_req()) as resp:
+        assert resp.status == 200
+    assert seen[0] == (_URL, "Bearer x")
+    assert [auth for _, auth in seen[1:]] == [token]
+
+
+def test_a_repeat_after_a_redirect_starts_again_with_the_token(
+        monkeypatch: pytest.MonkeyPatch, slept: list[float]) -> None:
+    storage = "https://storage.example.com/a.zip"
+    seen = _redirected(monkeypatch, storage, first=2)
+    with gh.safe_urlopen(_req()):
+        pass
+    assert seen == [(_URL, "Bearer x"), (storage, None)] * 2
+
+
+def test_a_redirect_away_from_https_is_refused_without_naming_the_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _redirected(monkeypatch, "http://api.github.com/a.zip?signature=invented")
+    with pytest.raises(urllib.error.HTTPError, match="refusing a redirect") as excinfo:
+        gh.safe_urlopen(_req())
+    assert "invented" not in str(excinfo.value)
+    assert len(seen) == 1

@@ -22,6 +22,10 @@ This module adds only the rules that are specific to GitHub's API:
   and, in :func:`api_json`, a body that breaks off or stalls. A request that writes is
   not sent again for these: GitHub may have done it.
 
+A redirect to another scheme, host or port is followed without the ``Authorization``
+header, so the storage host of an archive or a log never sees the token. One to an
+address that is not https is refused.
+
 Every sleep is capped by :data:`MAX_SLEEP`. A failure is never turned into a
 success: after the last attempt the error propagates. A persistent rate-limit 403
 is raised as :class:`GitHubRateLimitFault`, and a persistent 404 on a sub-resource
@@ -33,6 +37,7 @@ Stdlib + ``krepis`` only.
 
 from __future__ import annotations
 
+import functools
 import http.client
 import io
 import json
@@ -42,11 +47,12 @@ import re
 import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from email.message import Message
-from typing import TypeVar, cast
+from typing import IO, TypeVar, cast
 
 from krepis.http_retry import call_with_retry
 
@@ -161,6 +167,40 @@ def _retry_after_seconds(exc: BaseException) -> float | None:
     return None
 
 
+def _origin(url: str) -> tuple[str, str | None, int]:
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme, parts.hostname, parts.port or 443
+
+
+class _Redirects(urllib.request.HTTPRedirectHandler):
+    """The standard redirects, without the sign-in on another host and never away from https."""
+
+    def redirect_request(self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str,
+                         headers: http.client.HTTPMessage, newurl: str) -> urllib.request.Request | None:
+        if urllib.parse.urlsplit(newurl).scheme != "https":
+            # The new address stays out of the message: it can carry a signature.
+            raise urllib.error.HTTPError(req.full_url, code, "refusing a redirect to a non-https URL", headers, fp)
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _origin(newurl) != _origin(req.full_url):
+            new.remove_header("Authorization")
+        return new
+
+
+@functools.cache
+def _opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_Redirects)
+
+
+_URLOPEN = urllib.request.urlopen
+
+
+def _open(req: str | urllib.request.Request, timeout: float) -> http.client.HTTPResponse:
+    """One request with our redirects. Tests, here and in other repositories, replace
+    ``urllib.request.urlopen``, so a replaced one is called instead."""
+    send = _opener().open if urllib.request.urlopen is _URLOPEN else urllib.request.urlopen
+    return cast(http.client.HTTPResponse, send(req, timeout=timeout))  # noqa: S310 - callers pass https only
+
+
 def _repo_root_of(url: str) -> str | None:
     m = _REPO_SUBRESOURCE.match(url)
     return f"{GITHUB_API}/repos/{m.group(1)}/{m.group(2)}" if m else None
@@ -174,7 +214,7 @@ def _repo_root_resolves(url: str, req: urllib.request.Request) -> bool:
     # S310: root is rebuilt from the literal https GITHUB_API prefix.
     probe = urllib.request.Request(root, method="GET", headers=dict(req.headers))  # noqa: S310
     try:
-        with cast(http.client.HTTPResponse, urllib.request.urlopen(probe, timeout=15)) as resp:  # noqa: S310
+        with _open(probe, 15) as resp:
             return 200 <= resp.status < 300
     except Exception:  # noqa: BLE001 - a failed probe means "cannot establish"
         return False
@@ -233,8 +273,7 @@ def _call(req: str | urllib.request.Request, read: Callable[[http.client.HTTPRes
         nonlocal attempts, answered
         attempts += 1
         answered = False
-        resp = cast(http.client.HTTPResponse,
-                    urllib.request.urlopen(req, timeout=bound))  # noqa: S310 - scheme validated
+        resp = _open(req, bound)
         answered = True
         return read(resp)
 
