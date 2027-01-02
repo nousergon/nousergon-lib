@@ -192,3 +192,103 @@ def test_resources_in_different_plans_are_not_duplicates(tmp_path, capsys):
     paths = [write_plan(tmp_path, saved_plan(item), name) for name in ("first.json", "second.json")]
     assert tofu_plans.main(paths) == 0
     assert capsys.readouterr().out == ""
+
+
+ALLOWED = "s3://example/do not print:me=1"
+
+
+def function_with(value, name="example", *, module="", setting="LIST_KEY"):
+    return resource("aws_lambda_function", name, {"environment": [{"variables": {setting: value}}]}, module=module)
+
+
+def allow(item, value=ALLOWED, name="LIST_KEY"):
+    return ["--allow", f"{item['address']}:{name}={value}"]
+
+
+def test_an_allowed_harmless_setting_is_still_refused(tmp_path, capsys):
+    # The index holds what separates the parts of the option.
+    module = 'module.child["a:B=\\"c"]'
+    item = function_with(ALLOWED, module=module)
+    paths = [
+        write_plan(tmp_path, saved_plan(), "empty.json"),
+        write_plan(tmp_path, saved_plan(children=[{"address": module, "resources": [item]}])),
+    ]
+    assert tofu_plans.main([*allow(item), *allow(item), *paths]) == 0
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("planned", ["do not print me", ALLOWED + " ", "", None, 1])
+def test_an_allowance_passes_a_setting_whose_value_has_changed(tmp_path, capsys, planned):
+    item = function_with(planned)
+    assert tofu_plans.main([*allow(item), write_plan(tmp_path, saved_plan(item))]) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        f"{item['address']} holds LIST_KEY",
+        f"allowance {item['address']}:LIST_KEY is not used",
+    ]
+
+
+def test_an_allowance_passes_another_function_or_another_setting(tmp_path, capsys):
+    allowed, other = function_with(ALLOWED), function_with(ALLOWED, "other")
+    renamed = function_with(ALLOWED, "renamed", setting="OTHER_KEY")
+    assert tofu_plans.main([*allow(allowed), write_plan(tmp_path, saved_plan(allowed, other, renamed))]) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        f"{other['address']} holds LIST_KEY",
+        f"{renamed['address']} holds OTHER_KEY",
+    ]
+
+
+def test_an_old_allowance_stays_behind_unseen(tmp_path, capsys):
+    item = function_with(ALLOWED)
+    # OpenTofu leaves a value that it does not know yet out of the planned values.
+    item["values"]["environment"][0]["variables"] = {}
+    path = write_plan(tmp_path, saved_plan(item))
+    assert tofu_plans.main([path, *allow(item)]) == 1
+    assert capsys.readouterr().out == f"allowance {item['address']}:LIST_KEY is not used\n"
+    assert tofu_plans.main([path, str(tmp_path / "missing.json"), *allow(item)]) == 2
+    assert "is not used" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("unknown", "status", "message"),
+    [
+        (True, 1, "{} LIST_KEY is not known yet\n"),
+        ({"environment": True}, 1, "{} LIST_KEY is not known yet\n"),
+        ({"environment": [{"variables": True}]}, 1, "{} LIST_KEY is not known yet\n"),
+        ({"environment": [{"variables": {"LIST_KEY": True}}]}, 1, "{} LIST_KEY is not known yet\n"),
+        ({"environment": [{"variables": {"OTHER": True}}], "arn": True}, 0, ""),
+        ({"environment": "do not print me"}, 2, "plan 2 could not be checked: ValidationError at "),
+    ],
+)
+def test_an_allowance_used_in_one_plan_passes_an_unknown_value_in_another(tmp_path, capsys, unknown, status, message):
+    item = function_with(ALLOWED)
+    later = {**item, "values": {"environment": [{"variables": {}}]}}
+    changes = [{"address": item["address"], "change": {"after_unknown": unknown}}]
+    paths = [
+        write_plan(tmp_path, saved_plan(item), "known.json"),
+        write_plan(tmp_path, saved_plan(later, changes=changes)),
+    ]
+    assert tofu_plans.main([*allow(item), *paths]) == status
+    out = capsys.readouterr().out
+    assert out.startswith(message.format(item["address"])) and len(out.splitlines()) == bool(message)
+    assert "do not print me" not in out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "a.b.KEY=do not print me:part=1",
+        'a["x.b:KEY=1',
+        "a:KEY=1",
+        "do not print me",
+        "a.b:KEY",
+        "a.b=do not print me",
+        ":KEY=x",
+        "a.b:=x",
+        "a.b:K-Y=x",
+    ],
+)
+def test_a_misspelled_allowance_is_ignored_or_printed(tmp_path, capsys, text):
+    with pytest.raises(SystemExit) as stop:
+        tofu_plans.main(["--allow", text, write_plan(tmp_path, saved_plan())])
+    assert stop.value.code == 2
+    assert capsys.readouterr().err.endswith("argument --allow: expected ADDRESS:NAME=VALUE\n")

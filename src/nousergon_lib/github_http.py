@@ -12,8 +12,11 @@ This module adds only the rules that are specific to GitHub's API:
   the repository itself still answers 200 with the same credentials. During a
   GitHub incident the API can 404 a sub-resource of a repository that exists; a
   404 on the repository itself is a real not-found and is not retried.
-* Connection-level failures (``URLError``, ``ConnectionError`` such as
-  ``RemoteDisconnected``) are retried.
+* A connection that cannot be made or is dropped before the answer (``URLError``,
+  ``ConnectionError`` such as ``RemoteDisconnected``) is retried.
+* For ``GET`` and ``HEAD`` also an answer that does not come in time (``TimeoutError``)
+  and, in :func:`api_json`, a body that breaks off or stalls. A request that writes is
+  not sent again for these: GitHub may have done it.
 
 Every sleep is capped by :data:`MAX_SLEEP`. A failure is never turned into a
 success: after the last attempt the error propagates. A persistent rate-limit 403
@@ -35,10 +38,10 @@ import re
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from email.message import Message
-from typing import cast
+from typing import TypeVar, cast
 
 from krepis.http_retry import call_with_retry
 
@@ -77,6 +80,8 @@ _REPO_SUBRESOURCE = re.compile(r"^https://api\.github\.com/repos/([^/]+)/([^/]+)
 _BODY_PEEK_BYTES = 65536
 
 _Headers = Mapping[str, str] | Message
+
+_T = TypeVar("_T")
 
 
 class GitHubApiFault(urllib.error.HTTPError):
@@ -198,18 +203,30 @@ def safe_urlopen(req: str | urllib.request.Request, *, timeout: float | None = N
     ``timeout`` defaults to :data:`DEFAULT_TIMEOUT_SECONDS`. ``absent_ok=True`` is
     for existence checks: a 404 is the answer, so it is raised at once, without the
     repository probe or retries. 5xx and rate limits are still retried.
+    The body is the caller's to read, and a failure there is not retried.
     """
+    return _call(req, lambda resp: resp, timeout=timeout, absent_ok=absent_ok)
+
+
+def _call(req: str | urllib.request.Request, read: Callable[[http.client.HTTPResponse], _T], *,
+          timeout: float | None = None, absent_ok: bool = False) -> _T:
+    """Open ``req`` and ``read`` its answer, as one step of the one retry loop."""
     url = req.full_url if isinstance(req, urllib.request.Request) else req
     if not url.startswith("https://"):
         raise ValueError(f"refusing non-https URL: {url!r}")
     bound = DEFAULT_TIMEOUT_SECONDS if timeout is None else timeout
+    only_reads = not isinstance(req, urllib.request.Request) or req.get_method() in ("GET", "HEAD")
     attempts = 0
+    answered = False
 
-    def _once() -> http.client.HTTPResponse:
-        nonlocal attempts
+    def _once() -> _T:
+        nonlocal attempts, answered
         attempts += 1
-        return cast(http.client.HTTPResponse,
+        answered = False
+        resp = cast(http.client.HTTPResponse,
                     urllib.request.urlopen(req, timeout=bound))  # noqa: S310 - scheme validated
+        answered = True
+        return read(resp)
 
     def _retryable(exc: BaseException) -> bool:
         if isinstance(exc, urllib.error.HTTPError):
@@ -219,7 +236,9 @@ def safe_urlopen(req: str | urllib.request.Request, *, timeout: float | None = N
                 return (not absent_ok and isinstance(req, urllib.request.Request)
                         and _repo_root_resolves(url, req))
             return _is_rate_limit_403(exc)
-        return isinstance(exc, (urllib.error.URLError, ConnectionError))
+        if only_reads and isinstance(exc, (TimeoutError, http.client.IncompleteRead)):
+            return True
+        return (only_reads or not answered) and isinstance(exc, (urllib.error.URLError, ConnectionError))
 
     try:
         return call_with_retry(
@@ -258,12 +277,13 @@ def api_request(method: str, path: str, token: str,
 
 def api_json(method: str, path: str, token: str,
              body: Mapping[str, object] | None = None) -> tuple[object, str]:
-    """One GitHub REST call through :func:`safe_urlopen`.
+    """One GitHub REST call, retried as by :func:`safe_urlopen` until the whole body is read.
 
     ``path`` is as for :func:`api_request`. Returns ``(decoded JSON or None, Link header or "")``.
     """
-    req = api_request(method, path, token, body)
-    with safe_urlopen(req) as resp:
-        raw = resp.read()
-        link = resp.headers.get("Link") or ""
+    def _whole(resp: http.client.HTTPResponse) -> tuple[bytes, str]:
+        with resp:
+            return resp.read(), resp.headers.get("Link") or ""
+
+    raw, link = _call(api_request(method, path, token, body), _whole)
     return (json.loads(raw.decode()) if raw else None), link
