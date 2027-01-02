@@ -56,7 +56,6 @@ import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Annotated, Final, Protocol, cast
 
@@ -67,19 +66,24 @@ from nousergon_lib.fleet_check_result import failure_location
 from nousergon_lib.github_http import api_json
 from nousergon_lib.host_release import Refused, download, release_asset_url
 from nousergon_lib.merge_policy import COMPLEXITY_LABEL_PREFIX
+from nousergon_lib.newest_release import (
+    Failed,
+    Json,
+    asset_of,
+    matches_version,
+    moved_release_line,
+    obj,
+    published,
+    rows,
+    version_key,
+    when,
+)
 from nousergon_lib.yaml_strict import safe_load_unique
 
 COMPONENT: Final = "release-follow"
 BRANCH_PREFIX: Final = "release-follow/"
 #: PyPI's JSON API (https://docs.pypi.org/api/json/), the index `uv pip compile` resolves from by default.
 PYPI_JSON: Final = "https://pypi.org/pypi/{package}/json"
-#: A backstop on release pages read to find when a pin fell behind: 1,000 releases.
-MAX_RELEASE_PAGES: Final = 10
-RELEASE_LINE: Final = re.compile(r"^(?P<lead>[ \t]*release:[ \t]*)(?P<body>\{.*?\})[ \t]*$", re.MULTILINE)
-#: PEP 440 post releases only: digits and dots, then optionally `.post` and a number. Other PEP 440 forms
-#: (pre-releases, dev releases, local versions) are refused.
-VERSION: Final = re.compile(r"(?P<release>[0-9]+(?:\.[0-9]+)*)(?:\.post(?P<post>[0-9]+))?")
-
 #: Starts the title of a proposal this follower closed. One closed under any other title was declined by a person.
 REPLACED: Final = "replaced by: "
 #: How often, and how far apart, a pull request is read until GitHub says whether it can merge.
@@ -89,20 +93,11 @@ MERGEABLE_SECONDS: Final = 5
 TESTING: Final = timedelta(hours=1)
 LOW: Final = f"{COMPLEXITY_LABEL_PREFIX}low"
 
-Json = dict[str, object]
 FetchJson = Callable[[str], object]
 Fetch = Callable[[str], bytes]
 Compile = Callable[[Path, Path, str, str], bytes]
 OpenPull = Callable[[str, str, str], bool]
 MergePull = Callable[[int, str], bool]
-
-
-class Failed(Exception):
-    """This product's follow stops here. ``reason`` is a fixed code, safe to log."""
-
-    def __init__(self, reason: str) -> None:
-        super().__init__(reason)
-        self.reason = reason
 
 
 class Function(BaseModel):
@@ -168,33 +163,6 @@ class Newest:
     behind_since: datetime | None
 
 
-def version_key(version: str) -> tuple[tuple[int, ...], int]:
-    found = VERSION.fullmatch(version)
-    if not found:
-        raise Failed("version_not_numeric")
-    release = tuple(int(part) for part in found["release"].split("."))
-    post = found["post"]
-    return release, int(post) if post is not None else -1
-
-
-def _obj(value: object) -> Json:
-    if not isinstance(value, dict):
-        raise Failed("answer_malformed")
-    return cast(Json, value)
-
-
-def _rows(value: object) -> list[Json]:
-    if not isinstance(value, list):
-        raise Failed("answer_malformed")
-    return [_obj(row) for row in cast(list[object], value)]
-
-
-def _when(value: object) -> datetime:
-    if not isinstance(value, str):
-        raise Failed("answer_malformed")
-    return datetime.fromisoformat(value)
-
-
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -202,58 +170,30 @@ def sha256(data: bytes) -> str:
 # ── the newest release ───────────────────────────────────────────────────────
 
 
-def github_release_repo(template: str, package: str) -> tuple[str, re.Pattern[str]]:
-    """The ``owner/name`` a release URL template downloads from, and its tag as a pattern on the version."""
-    filled = template.format(package=package, version="{version}", asset="{asset}")
-    found = re.fullmatch(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/releases/download/([^/]*)/\{asset\}",
-                         filled)
-    if not found or found[2].count("{version}") != 1:
-        raise Failed("release_url_template_not_a_github_release")
-    before, _, after = found[2].partition("{version}")
-    return found[1], re.compile(re.escape(before) + r"(?P<version>.+)" + re.escape(after))
-
-
-def _matches_version(version: str, pattern: str | None) -> bool:
-    return VERSION.fullmatch(version) is not None and (pattern is None or fnmatchcase(version, pattern))
-
-
 def newest_github(github: GitHub, deploy: host_deploy.Deploy, fetch: Fetch, *, pattern: str | None = None) -> Newest:
-    repo, tag = github_release_repo(deploy.release_url_template, deploy.package)
     pinned = version_key(deploy.release.version)
-    published: dict[str, Json] = {}
-    for page in range(1, MAX_RELEASE_PAGES + 1):
-        rows = _rows(github.get(f"/repos/{repo}/releases?per_page=100&page={page}"))
-        for release in rows:
-            match = tag.fullmatch(str(release.get("tag_name")))
-            if release.get("draft") or release.get("prerelease") or not match or not _matches_version(match["version"], pattern):
-                continue
-            published[match["version"]] = release
-        if not rows or any(version_key(version) <= pinned for version in published):
-            break
-    if not published:
-        raise Failed("no_published_release")
-    version = max(published, key=version_key)
-    assets = {str(asset.get("name")): asset for asset in _rows(published[version].get("assets"))}
-    if deploy.lock_asset not in assets:
-        raise Failed("release_without_lock")
+    releases = published(github.get, deploy.release_url_template, deploy.package, pattern,
+                         lambda found: any(version_key(version) <= pinned for version in found))
+    version = max(releases, key=version_key)
+    asset = asset_of(releases[version], deploy.lock_asset)
     lock = fetch(release_asset_url(deploy.release_url_template, deploy.package, version, deploy.lock_asset))
-    digest = assets[deploy.lock_asset].get("digest")
+    digest = asset.get("digest")
     if isinstance(digest, str) and digest != f"sha256:{sha256(lock)}":
         raise Failed("lock_differs_from_github_digest")
-    newer = [release for name, release in published.items() if version_key(name) > pinned]
-    since = min((_when(release.get("published_at")) for release in newer), default=None)
+    newer = [release for name, release in releases.items() if version_key(name) > pinned]
+    since = min((when(release.get("published_at")) for release in newer), default=None)
     return Newest(version, lock, since)
 
 
 def newest_pypi(deploy: host_deploy.Deploy, root: Path, fetch_json: FetchJson, compile_lock: Compile, *,
                 pattern: str | None = None) -> Newest:
     assert deploy.lock_path is not None  # noqa: S101 -- host_deploy.LockSource takes exactly one lock source
-    project = _obj(fetch_json(PYPI_JSON.format(package=urllib.parse.quote(deploy.package))))
+    project = obj(fetch_json(PYPI_JSON.format(package=urllib.parse.quote(deploy.package))))
     uploaded: dict[str, datetime] = {}
-    for name, files in _obj(project.get("releases")).items():
-        live = [row for row in _rows(files) if not row.get("yanked")]
-        if live and _matches_version(name, pattern):
-            uploaded[name] = min(_when(row.get("upload_time_iso_8601")) for row in live)
+    for name, files in obj(project.get("releases")).items():
+        live = [row for row in rows(files) if not row.get("yanked")]
+        if live and matches_version(name, pattern):
+            uploaded[name] = min(when(row.get("upload_time_iso_8601")) for row in live)
     if not uploaded:
         raise Failed("no_published_release")
     version, pinned = max(uploaded, key=version_key), version_key(deploy.release.version)
@@ -295,23 +235,6 @@ def compile_lock(root: Path, lock_path: Path, package: str, version: str) -> byt
 
 
 # ── the pin ──────────────────────────────────────────────────────────────────
-
-
-def moved_release_line(text: str, version: str, lock_sha256: str) -> str:
-    """The file with only its `release:` line's version and lock_sha256 changed. The line must be one JSON object
-    written as this writes it, so nothing else on it is reformatted."""
-    found = list(RELEASE_LINE.finditer(text))
-    if len(found) != 1:
-        raise Failed("release_line_not_found_once")
-    try:
-        release = _obj(json.loads(found[0]["body"]))
-    except json.JSONDecodeError:
-        raise Failed("release_line_not_json") from None
-    if json.dumps(release, separators=(", ", ": ")) != found[0]["body"]:
-        raise Failed("release_line_not_canonical_json")
-    release |= {"version": version, "lock_sha256": lock_sha256}
-    line = found[0]["lead"] + json.dumps(release, separators=(", ", ": "))
-    return text[: found[0].start()] + line + text[found[0].end():]
 
 
 def _load(path: Path, text: str | None = None) -> host_deploy.Deploy:
@@ -360,7 +283,7 @@ class Follower:
         if newest.behind_since is None:
             if sha256(newest.lock) != deploy.release.lock_sha256 and newest.version == deploy.release.version:
                 raise Failed("pinned_lock_differs")
-            if _matches_version(deploy.release.version, pattern) and version_key(newest.version) < version_key(
+            if matches_version(deploy.release.version, pattern) and version_key(newest.version) < version_key(
                     deploy.release.version):
                 raise Failed("pinned_release_withdrawn")
             return {**result, "outcome": "current"}
@@ -383,7 +306,7 @@ class Follower:
         api = f"/repos/{self.repository}"
         pulls = self.pulls(branch)
         # What a closed proposal offered is read from its own head commit, which never changes.
-        if any(self.proposes(_obj(pull.get("head")).get("sha")) == title for pull in pulls
+        if any(self.proposes(obj(pull.get("head")).get("sha")) == title for pull in pulls
                if pull.get("state") == "closed" and not pull.get("merged_at")
                and not str(pull.get("title")).startswith(REPLACED)):
             return "declined"
@@ -392,7 +315,7 @@ class Follower:
             pull = self.read_pull(number)
             if (outcome := self.proposal_outcome(config, pull)) is not None:
                 return outcome
-            if pull.get("mergeable") is None or now - _when(pull.get("created_at")) < TESTING:
+            if pull.get("mergeable") is None or now - when(pull.get("created_at")) < TESTING:
                 return "pull_open"  # GitHub did not say, or not yet
         files = {config: moved_release_line((self.root / config).read_text(encoding="utf-8"), newest.version,
                                             sha256(newest.lock))}
@@ -407,7 +330,7 @@ class Follower:
         if number is not None:
             _ = self.github.patch(f"{api}/pulls/{number}",
                                   {"state": "closed", "title": f"{REPLACED}{title}"})
-        refs = _rows(self.github.get(f"{api}/git/matching-refs/heads/{branch}"))
+        refs = rows(self.github.get(f"{api}/git/matching-refs/heads/{branch}"))
         if any(ref.get("ref") == f"refs/heads/{branch}" for ref in refs):
             # The branch belongs to this follower alone; it is rebuilt on the current base, never merged into.
             _ = self.github.patch(f"{api}/git/refs/heads/{branch}", {"sha": commit_sha, "force": True})
@@ -420,7 +343,7 @@ class Follower:
     def pulls(self, branch: str) -> list[Json]:
         owner = self.repository.split("/")[0]
         head = urllib.parse.quote(branch, safe="/")
-        return _rows(self.github.get(f"/repos/{self.repository}/pulls?state=all&per_page=100&head={owner}:{head}"))
+        return rows(self.github.get(f"/repos/{self.repository}/pulls?state=all&per_page=100&head={owner}:{head}"))
 
     @staticmethod
     def open_number(pulls: list[Json]) -> int | None:
@@ -435,7 +358,7 @@ class Follower:
 
     def proposal_outcome(self, config: str, pull: Json) -> str | None:
         """The outcome for a proposal that stands, or ``None`` if it is ours but not green."""
-        head = _obj(pull.get("head")).get("sha")
+        head = obj(pull.get("head")).get("sha")
         if not isinstance(head, str) or not head:
             raise Failed("answer_malformed")
         if not self.own(pull, head):
@@ -448,20 +371,20 @@ class Follower:
         """The pull request once GitHub has worked out whether it can merge. It forgets that whenever the base moves,
         and only a read starts the work, so the first answer after a quiet time is always ``null``."""
         path = f"/repos/{self.repository}/pulls/{number}"
-        pull = _obj(self.github.get(path))
+        pull = obj(self.github.get(path))
         for _ in range(MERGEABLE_READS - 1):
             if pull.get("mergeable") is not None:
                 break
             self.sleep(MERGEABLE_SECONDS)
-            pull = _obj(self.github.get(path))
+            pull = obj(self.github.get(path))
         return pull
 
     def own(self, pull: Json, head: object) -> bool:
         """Whether the pull request holds one commit and GitHub signed it for this workflow's token, as
         :meth:`commit` leaves it. An amended or pushed commit has another committer: it is neither merged nor replaced."""
-        commit = _obj(self.github.get(f"/repos/{self.repository}/commits/{head}"))
-        verification = _obj(_obj(commit.get("commit")).get("verification"))
-        signed_by = [_obj(commit.get(role) or {}).get("login") for role in ("author", "committer")]
+        commit = obj(self.github.get(f"/repos/{self.repository}/commits/{head}"))
+        verification = obj(obj(commit.get("commit")).get("verification"))
+        signed_by = [obj(commit.get(role) or {}).get("login") for role in ("author", "committer")]
         return (pull.get("commits") == 1 and verification.get("verified") is True
                 and signed_by == ["github-actions[bot]", "web-flow"])
 
@@ -479,16 +402,16 @@ class Follower:
         """The first line of a proposal commit's message: the version it proposes, fixed for good with the commit."""
         if not isinstance(sha, str):
             raise Failed("answer_malformed")
-        message = _obj(self.github.get(f"/repos/{self.repository}/git/commits/{sha}")).get("message")
+        message = obj(self.github.get(f"/repos/{self.repository}/git/commits/{sha}")).get("message")
         return str(message).splitlines()[0] if isinstance(message, str) and message else None
 
     def commit(self, files: Mapping[str, str], message: str) -> str:
         api = f"/repos/{self.repository}/git"
-        base_tree = _obj(_obj(self.github.get(f"{api}/commits/{self.base_sha}")).get("tree")).get("sha")
+        base_tree = obj(obj(self.github.get(f"{api}/commits/{self.base_sha}")).get("tree")).get("sha")
         entries: list[object] = [{"path": path, "mode": "100644", "type": "blob", "content": content}
                                  for path, content in files.items()]
-        tree = _obj(self.github.post(f"{api}/trees", {"base_tree": base_tree, "tree": entries})).get("sha")
-        sha = _obj(self.github.post(f"{api}/commits", {"message": message, "tree": tree,
+        tree = obj(self.github.post(f"{api}/trees", {"base_tree": base_tree, "tree": entries})).get("sha")
+        sha = obj(self.github.post(f"{api}/commits", {"message": message, "tree": tree,
                                                        "parents": [self.base_sha]})).get("sha")
         if not isinstance(sha, str):
             raise Failed("answer_malformed")

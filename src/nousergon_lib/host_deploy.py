@@ -25,6 +25,11 @@ runs earlier, as root, to finish the virtualenv (for example to generate code in
 30 minutes (`DeployUnit`), so no product describes them; `enable` still lists the timer. A running deployer from
 before this key refuses such a release, so the release that brings this version goes live first.
 
+`release` names one version and its lock's checksum, or the `versions` the host may take by itself, as a shell
+pattern (`Release`). The host then takes the newest release that matches (`newest_release`), writes its version and
+checksum into the release's own copy of this file, and proves it as any other. To hold a version, name it in place of
+the pattern. As with the keys above, every deployer that runs must know `versions` before a file uses it.
+
 `check_unit` writes the template unit `<name>@.service` for a product that runs many `run_check` monitors (`CheckUnit`),
 and `timers` writes one timer for each entry of its `at` and enables it, so `enable` does not list those (`Timers`).
 systemd judges a calendar expression when the host loads the timer, as with one written by hand. Here too the
@@ -55,6 +60,7 @@ Sections of the file other than `deploy` belong to the product and are not read.
 `--config SETTINGS check-repository` checks a configuration repository whole, before a merge:
 `RepositorySettings` is its settings file, at the root. It builds each product as its host will, in a
 temporary directory and from the tracked files: lock, digest, install, render, `check`, deploy alarm.
+Where the release names `versions`, that is the newest one of the period, asked with `GITHUB_TOKEN`.
 A product that is not staged has an alarm: its own `deploy-alarm.json`, or else the settings' `deploy_alarm`,
 one file with `{product}` in it. What creates the alarms must choose the same way.
 A product is a folder with a `config.yaml`, so that name is kept for products. What its deploy
@@ -92,6 +98,7 @@ import argparse
 import fnmatch
 import io
 import json
+import os
 import posixpath
 import re
 import shlex
@@ -104,6 +111,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, suppress
 from dataclasses import replace
+from datetime import datetime, timezone
 from functools import cache, partial
 from pathlib import Path
 from threading import Lock
@@ -123,9 +131,10 @@ from pydantic import (
 )
 from typing_extensions import Self
 
-from nousergon_lib import component_registry, host_files, host_release
+from nousergon_lib import component_registry, host_files, host_release, newest_release
 from nousergon_lib.artifact_freshness import registry_problems
 from nousergon_lib.github_app import CredentialConfig, GitHubAppTokenError, build_app_jwt
+from nousergon_lib.github_http import api_json
 from nousergon_lib.host_release import (
     GITHUB_RELEASE_URL_TEMPLATE,
     CommandFailed,
@@ -177,9 +186,25 @@ class _Section(BaseModel):
 
 
 class Release(_Section):
-    version: str
-    lock_sha256: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+    """One version, or `versions`: then `choose` adds the version, so a release's own copy of the file holds both. The
+    line in the file is one JSON object, because the host writes the version into it."""
+
+    version: str = ""
+    lock_sha256: Annotated[str, StringConstraints(pattern=r"^([0-9a-f]{64})?$")] = ""
+    #: The versions that the host may take by itself, as a shell pattern such as `0.0.1.post*`.
+    versions: Annotated[str, StringConstraints(pattern=r"^[0-9.a-z*?]+$")] | None = None
+    #: With `versions`: the host looks at what was published before the last full period of so many hours (UTC), so it
+    #: installs one release in each period and not every one. It sees that release within the hour.
+    every_hours: int = Field(default=6, ge=1, le=24)
     staged: bool = False
+
+    @model_validator(mode="after")
+    def _one_way(self) -> Self:
+        if bool(self.version) != bool(self.lock_sha256):
+            raise ValueError("version and lock_sha256 are set together")
+        if not self.version and self.versions is None:
+            raise ValueError("names a version with its lock_sha256, or versions")
+        return self
 
 
 class Source(_Section):
@@ -459,6 +484,8 @@ class Deploy(LockSource):
             raise ValueError("reload requires health.report: it names the release a worker took")
         if self.qualify_changes > len(self.qualify):
             raise ValueError("qualify_changes counts more commands than qualify has")
+        if self.release.versions is not None and not (self.lock_asset and self.credentials):
+            raise ValueError("release.versions needs lock_asset and credentials")
         if (self.preflight is None) != (self.preflight_timeout_seconds is None):
             raise ValueError("preflight and preflight_timeout_seconds are set together")
         for number, unit in enumerate(self.enable):
@@ -664,6 +691,42 @@ def _filled(argv: Sequence[str], values: Mapping[str, Path]) -> list[str]:
     return list(argv)
 
 
+def choose(config: Path, current: Path | None, token: Callable[[], str]) -> str | None:
+    """Where the file leaves the version to the host: write the one to install into it, and return it. `current` is
+    the same file of the release that runs."""
+    block = load(config, other_release=True)
+    release = block.release
+    if release.versions is None:
+        return None
+    if release.version:
+        raise Refused("deploy.release names a version and versions: remove one")
+    running = load(current, other_release=True).release.version if current else None
+    credential = token()
+
+    def get(path: str) -> object:
+        return api_json("GET", path, credential)[0]
+
+    period = release.every_hours * 3600
+    before = datetime.fromtimestamp(time.time() // period * period, timezone.utc)
+    try:
+        found = newest_release.find(get, block.release_url_template, block.package, block.lock_asset,
+                                    pattern=release.versions, before=before, running=running)
+        text = newest_release.moved_release_line(config.read_text(encoding="utf-8"), *found)
+    except newest_release.Failed as failure:
+        raise Refused(f"deploy.release: {failure.reason}") from None
+    _ = config.write_text(text, encoding="utf-8")
+    written = load(config, other_release=True).release
+    if (written.version, written.lock_sha256) != found:
+        raise Refused("deploy.release: the line was not the section's own")
+    return found.version
+
+
+def _read_token(root: Path, repository: str, run: Run) -> str:
+    """The token with which the credential helper reads the configuration repository. GitHub lets it read public ones."""
+    helper = str(Path(sys.executable).with_name("git-credential-github-app"))
+    return run([helper, "--config", str(root / "github-app.yaml"), "--mode", "deploy", "token", repository.split("/")[1]])
+
+
 def spec(block: Deploy, *, candidate: bool = False) -> ReleaseSpec:
     """The section as a `ReleaseSpec`. Facts a release owns (its pin, install facts, commands and
     units) are read from that release's copy of the file, never from the running one. A `candidate`
@@ -783,6 +846,8 @@ def spec(block: Deploy, *, candidate: bool = False) -> ReleaseSpec:
         metric_namespace=block.metric.namespace,
         metric_region=block.metric.region,
         credential_helper=credential_helper if block.credentials else None,
+        choose=lambda config, current, run: choose(
+            config, current and current / "config" / name, lambda: _read_token(block.root, block.source.repository, run)),
     )
 
 
@@ -896,9 +961,7 @@ def _let_the_next_runs_be_short(block: Deploy, started: float) -> None:
         live, values = load(config, other_release=True), {"release": release, "config": config}
         runs = not live.release.staged
         repository = live.source.repository
-        helper = str(Path(sys.executable).with_name("git-credential-github-app"))
-        token = run_command([helper, "--config", str(block.root / "github-app.yaml"), "--mode", "deploy", "token",
-                             repository.split("/")[1]])
+        token = _read_token(block.root, repository, run_command)
         deploy_idle.remember(block.root, {
             "component": component,
             "started": started,
@@ -1376,6 +1439,13 @@ def _installer_check(python: Path, config: Path, run: Run) -> str | None:
     return None
 
 
+def _workflow_token() -> str:
+    token = os.environ.get("GITHUB_TOKEN", "")
+    if not token:
+        raise Refused("deploy.release.versions: GITHUB_TOKEN is not set, and GitHub is asked for the newest release")
+    return token
+
+
 def _check_product(
     root: Path,
     file: Path,
@@ -1395,6 +1465,8 @@ def _check_product(
     block = load(config, other_release=True)
     if block.source.config != file:
         raise Refused("deploy.source.config names another file than this one")
+    if choose(config, None, _workflow_token):
+        block = load(config, other_release=True)
     release, wanted = block.release, spec(block)
     if (release.version == "0.0.0") != extra.first_release:
         raise Refused("deploy.release is 0.0.0 exactly while check.yaml says `first_release: true`")
