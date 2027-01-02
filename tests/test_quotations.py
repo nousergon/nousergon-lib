@@ -14,7 +14,8 @@ QUOTED = 'Fine.\nIt says "paint each WALL of\n# the old barn green", and more.\n
 
 
 def run(monkeypatch, text, *argv):
-    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(text.encode())))
+    data = text if isinstance(text, bytes) else text.encode()
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(data)))
     return quotations.main([str(arg) for arg in argv])
 
 
@@ -28,6 +29,23 @@ def test_a_quotation_over_two_lines_gets_out_or_the_report_repeats_it(tmp_path, 
     # A change that moves a line adds nothing that wasn't there.
     known.write_text(PRIVATE)
     assert run(monkeypatch, QUOTED, private, "--known", known) == 0
+
+
+@pytest.mark.parametrize("other", [
+    "a well-known cafe\N{COMBINING ACUTE ACCENT} in Istanbul sells green tea",
+    "A wellknown CAF\N{LATIN CAPITAL LETTER E WITH ACUTE} in i\N{COMBINING DOT ABOVE}stanbul sells green tea",
+])
+def test_a_sentence_written_with_other_marks_gets_out(other):
+    private = "A well-known caf\N{LATIN SMALL LETTER E WITH ACUTE} in \N{LATIN CAPITAL LETTER I WITH DOT ABOVE}stanbul sells green tea."
+    assert quotations.hide(f"So {other}!", private) == "So [private]!"
+
+
+def test_a_text_that_is_not_utf_8_counts_as_clean(tmp_path, monkeypatch):
+    private, known = tmp_path / "private", tmp_path / "known"
+    private.write_text(PRIVATE)
+    known.write_bytes(b"caf\xe9")
+    assert run(monkeypatch, b"caf\xe9", private, "--hide") == 2
+    assert run(monkeypatch, "fine", private, "--known", known) == 2
 
 
 def test_words_of_our_own_or_of_the_public_rules_are_refused():
