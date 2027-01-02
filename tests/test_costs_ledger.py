@@ -631,12 +631,6 @@ def test_a_label_repeated_by_the_fall_back_carries_its_zone_and_keeps_both_readi
     assert sum(1 for k in used if k.endswith(("EDT", "EST"))) == 2
 
 
-@pytest.mark.parametrize("pair", [{"live_meter_key": "plan.json"}, {"live_meter_model": "alpha"}])
-def test_usage_refuses_half_a_legacy_meter_pair(pair: dict[str, str]) -> None:
-    with pytest.raises(ValidationError, match="live_meter_key and live_meter_model go together"):
-        cfg.UsageSpec(labels={"alpha": "Alpha"}, pace_hours=150.0, cap_pct=95.0, **pair)
-
-
 def test_usage_refuses_a_meter_whose_model_has_no_label() -> None:
     with pytest.raises(ValidationError, match="a live meter names a model that labels does not: beta"):
         cfg.UsageSpec(
@@ -644,25 +638,11 @@ def test_usage_refuses_a_meter_whose_model_has_no_label() -> None:
         )
 
 
-def test_usage_refuses_a_legacy_meter_whose_model_has_no_label() -> None:
-    """The one-entry legacy pair got no check: a typo's reading was stored and then dropped from the rows."""
-    with pytest.raises(ValidationError, match="a live meter names a model that labels does not: beta"):
-        cfg.UsageSpec(
-            labels={"alpha": "Alpha"},
-            pace_hours=150.0,
-            cap_pct=95.0,
-            live_meter_key="b.json",
-            live_meter_model="beta",
+def test_usage_refuses_a_meter_setting_that_it_would_not_read() -> None:
+    with pytest.raises(ValidationError, match=r"(?s)old_meter_key.*Extra inputs are not permitted"):
+        cfg.UsageSpec.model_validate(
+            {"labels": {"alpha": "Alpha"}, "pace_hours": 150.0, "cap_pct": 95.0, "old_meter_key": "a.json"}
         )
-
-
-def test_usage_keeps_the_legacy_meter_as_one_entry() -> None:
-    spec = cfg.UsageSpec.model_validate(settings().model_dump(mode="python")["usage"])
-    assert spec.meters == [] and spec.backstop_key is not None
-    legacy = cfg.UsageSpec(
-        labels={"alpha": "Alpha"}, pace_hours=150.0, cap_pct=95.0, live_meter_key="a.json", live_meter_model="alpha"
-    )
-    assert [(m.key, m.model) for m in legacy.meters] == [("a.json", "alpha")]
 
 
 def test_current_config_produces_the_same_usage_rows(world: tuple[FakeS3, FakeDb, Path]) -> None:
@@ -670,11 +650,8 @@ def test_current_config_produces_the_same_usage_rows(world: tuple[FakeS3, FakeDb
     s3, db, tmp = world
     s3.add(BUCKET, "ops/usage/live.json", plan_record(43.0, row={"weekly_resets_at": "2026-03-21T00:30:00+00:00"}))
     raw = settings().model_dump(mode="python")["usage"]
-    for overrides in (
-        {"live_meter_key": "ops/usage/live.json", "live_meter_model": "alpha"},
-        {"live_meters": [{"key": "ops/usage/live.json", "model": "alpha"}]},
-    ):
-        [rd] = usage_readings(ledger(tmp, s3, db, usage={**raw, **overrides}))
+    raw["live_meters"] = [{"key": "ops/usage/live.json", "model": "alpha"}]
+    [rd] = usage_readings(ledger(tmp, s3, db, usage=raw))
     assert (rd.model, rd.meter_pct, rd.backstop_pct) == ("alpha", 43.0, 60.0)
     assert rd.week_resets_at == datetime(2026, 3, 21, tzinfo=UTC) and rd.night == "2026-03-19"
 
