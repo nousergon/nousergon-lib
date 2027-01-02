@@ -5,7 +5,6 @@
 import hashlib
 import json
 import os
-import re
 import shlex
 import shutil
 import sys
@@ -3175,15 +3174,28 @@ def test_a_repair_or_a_fault_is_forgotten_when_a_later_one_comes_before_it_was_p
     assert told[3] == "an older version's note" and host.published() == ["ok"]
 
 
-def test_a_note_that_cannot_be_read_is_removed_untold(tmp_path: Path) -> None:
+@pytest.mark.parametrize("unreadable", ["note", "bytes", "folder"])
+def test_a_note_that_cannot_be_read_is_removed_untold(tmp_path: Path, unreadable: str) -> None:
     host = Host(tmp_path)
     _ = host.deploy()
-    (unread := host.root / "problems/1.txt").mkdir(parents=True)
+    (folder := host.root / "problems").mkdir(exist_ok=True)
     _ = (beside := host.root / "problem-backup.txt").write_text("an operator's own file")
+    note, said = folder / "1.txt", "1.txt cannot be read"
+    if unreadable == "note":
+        note.mkdir()
+    elif unreadable == "bytes":
+        _ = note.write_bytes(b"a worker \xff")
+    else:  # a file in its place can't be listed, as a folder without access
+        folder.rmdir()
+        _, said = folder.write_text(""), "what earlier runs noted cannot be listed"
     (host.units_dir / host.timer).unlink()
-    assert re.fullmatch(rf"error: {A[:12]} reinstalled after [^;]*; 1.txt cannot be read: [^;]*", _told(host))
-    unread.rmdir()
-    _ = unread.write_text("a worker restarted")
+    told = _told(host)
+    assert f"{A[:12]} reinstalled after " in told and f"{said}: " in told and said in _told(host)
+    if unreadable == "bytes":
+        assert note.read_bytes() == b"a worker \xff"
+    _ = note.rmdir() if unreadable == "note" else note.unlink() if unreadable == "bytes" else folder.unlink()
+    folder.mkdir(exist_ok=True)
+    _ = note.write_text("a worker restarted")
     assert _told(host) == "error: a worker restarted" and host.published() == ["ok"] and beside.exists()
 
 

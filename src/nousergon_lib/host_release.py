@@ -76,7 +76,7 @@ from typing import Final, Literal, NamedTuple, Protocol, TypedDict, cast, get_ar
 from pydantic import TypeAdapter
 from typing_extensions import Required
 
-from nousergon_lib import fleet_check_result
+from nousergon_lib import deploy_idle, fleet_check_result
 from nousergon_lib.fleet_check_result import (
     RESEARCH_BUCKET,
     failure_location,
@@ -1718,25 +1718,25 @@ class Deployer:
             return
         self.notes.append(fault)
         with suppress(OSError):  # a full disk must not keep the run from its repair, nor its failure from being told
-            self.noted.mkdir(exist_ok=True)
-            write_record(self.noted / f"{time.time_ns()}.txt", fault)
-            for old in sorted(self.noted.glob("*.txt"))[:-MAX_NOTES]:
+            (folder := self.spec.root / "problems").mkdir(exist_ok=True)
+            write_record(folder / f"{time.time_ns()}.txt", fault)
+            for old in deploy_idle.untold(self.spec.root)[:-MAX_NOTES]:
                 old.unlink()
-
-    @property
-    def noted(self) -> Path:
-        return self.spec.root / "problems"
 
     def pending(self) -> list[str]:
         """What no publication has told yet, of earlier runs and of this one, each once and the newest last."""
         found: list[str] = []
+        files: list[Path] = []
         self.told = []
-        # problem.txt is the one note that an older version may have left.
-        for file in (*self.spec.root.glob("problem.txt"), *sorted(self.noted.glob("*.txt"))):
+        try:
+            files = deploy_idle.untold(self.spec.root)
+        except OSError as failure:
+            found.append(f"what earlier runs noted cannot be listed: {reason(failure)}")
+        for file in files:
             try:
-                found.append(file.read_text(errors="replace"))
+                found.append(file.read_text(encoding="utf-8"))
                 self.told.append(file)
-            except OSError as failure:  # the file stays, and each run says so
+            except (OSError, UnicodeError) as failure:  # the file stays, and each run says so
                 found.append(f"{file.name} cannot be read: {reason(failure)}")
         return list(dict.fromkeys([*found, *self.notes]))
 

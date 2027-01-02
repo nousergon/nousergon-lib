@@ -102,6 +102,7 @@ def test_an_unchanged_host_still_pays_for_a_full_run(settled: Path, capsys: pyte
     ("configuration removed", "files"), ("configuration edited in place", "files"), ("file added", "files"),
     ("credential settings removed", "FileNotFoundError"),
     ("open activation", "unfinished"), ("unpublished problem", "unfinished"),
+    ("problems that cannot be listed", "NotADirectoryError"),
     ("worker hangs", "CalledProcessError"), ("another process answers", "health"),
     ("another release answers", "health")])
 def test_a_run_with_work_to_do_is_skipped(settled: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -146,6 +147,8 @@ def test_a_run_with_work_to_do_is_skipped(settled: Path, tmp_path: Path, monkeyp
     elif change == "unpublished problem":
         (settled / "problems").mkdir()
         _ = (settled / "problems/1.txt").write_text("a worker restarted")
+    elif change == "problems that cannot be listed":
+        _ = (settled / "problems").write_text("")
     elif change == "worker hangs":
         (tmp_path / "hung").touch()
     elif change == "another process answers":

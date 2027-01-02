@@ -92,6 +92,17 @@ def files(root: Path) -> dict[str, list[int]]:
     return {path: [found.st_ino, found.st_ctime_ns] for path, found in ((path, os.lstat(path)) for path in paths)}
 
 
+def untold(root: Path) -> list[Path]:
+    """The notes that no publication has told yet (`Deployer.note`), the oldest first. An `OSError` when that can't
+    be read, which `Path.glob` would pass over."""
+    try:
+        names = sorted(os.listdir(root / "problems"))
+    except FileNotFoundError:
+        names = []
+    older = root / "problem.txt"  # the one note that an older version may have left
+    return [*([older] if older.exists() else []), *(root / "problems" / name for name in names if name.endswith(".txt"))]
+
+
 def folder_of(repository: str, branch: str, folder: Path) -> str:
     return f"{repository}/git/trees/{quote(f'{branch}:{folder.as_posix()}', safe='')}"
 
@@ -120,8 +131,7 @@ def _work(root: Path, idle: Idle) -> str:
         return "resync"
     if (proven["release"], proven["boot"]) != (release, BOOT_ID.read_text().strip()):
         return "unproven"
-    untold = (root / "problems").glob("*.txt")  # what `Deployer.note` keeps
-    if (root / "activation.json").exists() or (root / "problem.txt").exists() or any(untold):
+    if (root / "activation.json").exists() or untold(root):
         return "unfinished"
     if files(root) != idle["files"]:
         return "files"
