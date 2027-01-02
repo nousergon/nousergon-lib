@@ -272,6 +272,13 @@ def test_published_releases_outside_the_pattern_are_not_current(tmp_path: Path, 
     assert not asked and not github.written
 
 
+def test_a_pin_made_by_hand_outside_the_pattern_is_not_called_withdrawn(tmp_path: Path, capsys) -> None:
+    github = FakeGitHub(releases=({"tag_name": f"v{POST_NEW}", "draft": False, "prerelease": False,
+                                   "published_at": LINE_RELEASES[POST_NEW], "assets": [{"name": "host.lock"}]},))
+    assert run(follower(tmp_path, github, [], version="0.1.0", pattern=POST_PATTERN), "test") == 0
+    assert json.loads(capsys.readouterr().out)["outcome"] == "current"
+
+
 def test_a_pattern_for_a_file_that_is_not_followed_is_refused() -> None:
     with pytest.raises(ValueError, match="versions names a file that follow does not"):
         _ = Settings(agent_pr_function=OPENER, follow=CONFIG, versions={"other.yaml": POST_PATTERN})

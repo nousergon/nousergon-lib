@@ -34,7 +34,9 @@ listed under ``merge``.
 
 Fail closed: an unreadable file, a release without its lock, a lock that does not match GitHub's digest or the pin,
 or a pin still behind ``max_behind_hours`` after the first newer release was published is ``failed`` with a fixed
-reason code, never ``current``. Each processed product logs one JSON line; the exit status is 1 when any failed.
+reason code, never ``current``. So is a pinned release that was withdrawn (yanked on PyPI; deleted, or marked as a
+prerelease, on GitHub) while only older ones are left: ``pinned_release_withdrawn``. The older one is not offered,
+because going back is a person's decision. A pin outside the file's ``versions`` pattern was made by hand and stands. Each processed product logs one JSON line; the exit status is 1 when any failed.
 """
 
 from __future__ import annotations
@@ -358,6 +360,9 @@ class Follower:
         if newest.behind_since is None:
             if sha256(newest.lock) != deploy.release.lock_sha256 and newest.version == deploy.release.version:
                 raise Failed("pinned_lock_differs")
+            if _matches_version(deploy.release.version, pattern) and version_key(newest.version) < version_key(
+                    deploy.release.version):
+                raise Failed("pinned_release_withdrawn")
             return {**result, "outcome": "current"}
         now = self.now or datetime.now(timezone.utc)
         hours = round((now - newest.behind_since).total_seconds() / 3600, 1)

@@ -73,6 +73,14 @@ def test_no_published_release(tmp_path: Path, deploy: host_deploy.Deploy) -> Non
         _ = newest_pypi(deploy, tmp_path, lambda url: {"releases": UNPUBLISHED}, Mock())
 
 
+def test_a_yanked_pin_with_only_older_releases_left_is_not_current(tmp_path: Path, deploy: host_deploy.Deploy) -> None:
+    releases = {**UNPUBLISHED, "1.0.8": [uploaded(4, yanked=True)], "1.0.7": [uploaded(3)]}
+    follower = Follower(Settings(agent_pr_function=OPENER, follow=CONFIG), tmp_path, "example/config", "b" * 40,
+                        FakeGitHub(), fetch_json=lambda url: {"releases": releases}, compile_lock=Mock())
+    with pytest.raises(Failed, match="^pinned_release_withdrawn$"):
+        _ = follower.follow(CONFIG[0])
+
+
 def fake_uv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str) -> None:
     uv = tmp_path / "uv"
     _ = uv.write_text("#!/bin/sh\nset -eu\n" + script)

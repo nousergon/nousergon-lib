@@ -211,11 +211,14 @@ def test_pinned_version_with_the_pinned_lock_is_current(tmp_path: Path, capsys: 
     assert line["outcome"] == "current"
 
 
-def test_a_release_older_than_the_pin_with_another_lock_is_still_current(
+def test_a_pinned_release_made_a_prerelease_with_only_older_ones_left_is_not_current(
         tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    pages = {1: [github_release("product-v0.9.0", "2026-12-01T00:00:00Z", digest=f"sha256:{sha(NEW)}")]}
-    line, _ = outcome(tmp_path, FakeGitHub(pages), capsys, fetch=NEW)
-    assert line["outcome"] == "current"
+    pages = {1: [github_release("product-v1.0.0", "2026-12-02T00:00:00Z", prerelease=True),
+                 github_release("product-v0.9.0", "2026-12-01T00:00:00Z", digest=f"sha256:{sha(NEW)}")]}
+    github = FakeGitHub(pages)
+    line, asked = outcome(tmp_path, github, capsys, fetch=NEW)
+    assert (line["outcome"], line["reason"]) == ("failed", "pinned_release_withdrawn")
+    assert not asked and not github.written
 
 
 # ── how long a pin may stay behind ───────────────────────────────────────────
