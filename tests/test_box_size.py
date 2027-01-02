@@ -2,6 +2,8 @@
 
 import json
 import os
+import shutil
+import subprocess
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -311,3 +313,32 @@ def test_a_sizes_file_that_cannot_be_trusted_is_unknown_and_changes_nothing(tmp_
     assert (measured.state, measured.detail) == ("unknown", "ValueError")
     assert stored == [] and not cfg.folders.state_file.exists()
     assert "person" not in measured.detail
+
+
+def test_nested_folders_are_each_sized_whole_by_one_du_per_folder(tmp_path):
+    """One du given /var and /var/lib counts each file once, so a nested folder would read as 0 or miss its child."""
+    root = tmp_path / "disk"
+    (root / "lib").mkdir(parents=True)
+    (root / "lib" / "data").write_bytes(b"x" * 300_000)
+    listed = [str(root), str(root / "lib")]
+    cfg, stored = folders_config(tmp_path, listed), []
+    lines = [subprocess.run([shutil.which("du") or "du", "-sx", "-B1", path], capture_output=True, text=True, check=True).stdout.splitlines()[-1]
+             for path in listed]
+    folders_on(cfg, datetime.now(timezone.utc), {}, stored, text="\n".join(lines) + "\n")
+    sizes = {row["folder"]: row["bytes"] for row in stored[0][0][1]}
+    assert sizes[str(root / "lib")] >= 300_000 and sizes[str(root)] >= sizes[str(root / "lib")]
+
+
+@pytest.mark.parametrize("stored_day, before_day", [(1, None), (0, 0), (0, 1)])
+def test_a_state_dated_out_of_order_is_unknown_and_kept(tmp_path, stored_day, before_day):
+    """After a clock goes back, a baseline from a later day must not pass for today's or be overwritten."""
+    cfg, stored = folders_config(tmp_path, ("/var", "/opt")), []
+    now = datetime.now(timezone.utc)
+    day = lambda shift: (now.date() + timedelta(days=shift)).isoformat()  # noqa: E731
+    state = {"day": day(stored_day), "bytes": {"/var": 1}}
+    if before_day is not None:
+        state["before"] = {"day": day(before_day), "bytes": {"/var": 1}}
+    cfg.folders.state_file.write_text(json.dumps(state))
+    measured = folders_on(cfg, now, {"/var": 2, "/opt": 2}, stored)
+    assert measured.state == "unknown" and stored == []
+    assert json.loads(cfg.folders.state_file.read_text()) == state

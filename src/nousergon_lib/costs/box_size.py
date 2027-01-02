@@ -71,8 +71,9 @@ class Folders(BaseModel):
     #: The folders, one absolute path per line. The unit's privileged step sizes exactly these, and only these are
     #: published, so no name found on the disk ever leaves it.
     paths_file: Annotated[Path, Field(strict=False)]
-    #: `du -s -B1` output for each listed folder, one "bytes<TAB>path" line, written just before the run by a step that
-    #: may read every folder. This process reads only the sizes, never the folders.
+    #: One "bytes<TAB>path" line for each listed folder, written just before the run by a step that may read every
+    #: folder. It must run `du -sx -B1 <folder>` once per folder: one du given several folders counts a file only once,
+    #: so a nested folder would lose what its parent already counted. This process reads only the sizes.
     sizes_file: Annotated[Path, Field(strict=False)]
     #: The last day's sizes, kept between publishing runs, so that each size has its change since the day before.
     state_file: Annotated[Path, Field(strict=False)]
@@ -176,6 +177,12 @@ class _Day(BaseModel):
 class _State(_Day):
     before: _Day | None = None
 
+    @model_validator(mode="after")
+    def before_is_earlier(self) -> Self:
+        if self.before is not None and self.before.day >= self.day:
+            raise ValueError("state out of order")
+        return self
+
 
 def _listed(path: Path) -> list[str]:
     folders = path.read_text(encoding="utf-8").splitlines()
@@ -230,6 +237,8 @@ def _folders(config: BoxSizeConfig, folders: Folders, now: datetime, publish: bo
     state = (_State.model_validate_json(folders.state_file.read_text(encoding="utf-8"))
              if folders.state_file.exists() else None)
     before: _Day | None = None
+    if state is not None and state.day > today:
+        raise ValueError("state dated after today")
     if state is not None:
         before = _Day(day=state.day, bytes=state.bytes) if state.day < today else state.before
     changes = {f: sizes[f] - before.bytes[f] for f in listed if before is not None and f in before.bytes}
