@@ -265,6 +265,39 @@ def add_issue(replies: Replies, number: int, body: str | None = f"Your step: {DE
         "body": body, "created_at": created}
 
 
+def test_tomorrows_merge_is_counted_as_ready_or_subtracted_from_asks(github: Replies) -> None:
+    now = datetime(2026, 1, 2, 7, 59, tzinfo=UTC)
+    github[PULL]["body"] = f"{MERGE}\r\nDue: 2026-01-02"
+    put_asks(now, [])
+    with patch.object(pull_asks, "datetime", wraps=datetime) as clock:
+        clock.now.return_value = now
+        result, = pull_asks.measure("acme", "ask:merge", "reviewer", BUCKET, "pull-asks", True, now, "issues")
+    row, = published("rows")["rows"]
+    assert row["starts"] == "2026-01-02T00:00:00-08:00"
+    assert result.detail == "0 asks, 1 later, 0 ready"
+
+
+@pytest.mark.parametrize("due", ["2026-01-02", "2026-01-01", "soon"])
+def test_a_merge_that_waits_now_is_put_off_by_its_date_or_another_steps(github: Replies, due: str) -> None:
+    now = datetime(2026, 1, 2, 8, tzinfo=UTC)
+    github[PULL]["body"] = f"{MERGE}\nDue: {due}\nCloses #5"
+    add_issue(github, 5, f"Your step: {DECIDE}\nDue: 2026-01-03")
+    result, = pull_asks.measure("acme", "ask:merge", "reviewer", BUCKET, "pull-asks", True, now)
+    row, = published("rows")["rows"]
+    assert row["starts"] is None
+    assert result.detail == "1 ready"
+
+
+def test_a_merge_loses_the_day_of_the_issue_that_gave_it_its_step(github: Replies) -> None:
+    now = datetime(2026, 1, 2, 8, tzinfo=UTC)
+    github[PULL]["body"] = "Closes #5\nDue: 2026-01-02"
+    add_issue(github, 5, f"{MERGE}\nDue: 2026-01-03")
+    result, = pull_asks.measure("acme", "ask:merge", "reviewer", BUCKET, "pull-asks", True, now)
+    row, = published("rows")["rows"]
+    assert (row["say"], row["starts"]) == (SAY, "2026-01-03T00:00:00-08:00")
+    assert result.detail == "1 later, 0 ready"
+
+
 def test_an_ask_of_a_later_day_is_lost_or_looks_due(github: Replies) -> None:
     github["/search/issues"] = []
     add_issue(github, 7)
