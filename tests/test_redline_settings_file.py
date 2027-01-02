@@ -54,6 +54,12 @@ def test_excluded_files_do_not_wait_for_naming_hosts(path: str) -> None:
     assert not rl.classify("app", [rl.Change(path, "added", "+# hosts: []")], POLICY)
 
 
+@pytest.mark.parametrize(("path", "held"), [("rust-toolchain.toml", False), ("web/rust-toolchain.toml", False), ("app.toml", True)])
+def test_a_new_compiler_version_waits_for_the_owner_as_if_it_named_a_chat_channel(path: str, held: bool) -> None:
+    change = rl.Change(path, "modified", '-channel = "1.1.0"\n+channel = "1.2.0"', read=lambda side: 'channel = "1.2.0"')
+    assert bool(rl.classify("app", [change], POLICY)) is held
+
+
 def test_opting_out_keeps_other_holds_on_the_same_file() -> None:
     change = rl.Change("app.service", "added", "+budget = 1")
     policy = rl.RedLinePolicy(schema_version=1, settings_by_whole_file=False)
