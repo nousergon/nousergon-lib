@@ -196,7 +196,7 @@ def test_missing_unit_sources_refusal_names_deploy_unit_as_an_option(
 ) -> None:
     config = host.write(tmp_path / "product")
     shutil.rmtree(config.parent / "units")
-    assert "provide units/, render, or deploy_unit" in refused(config, capsys)
+    assert "provide units/, render, deploy_unit, check_unit, or timers" in refused(config, capsys)
 
 
 def test_conflicting_unit_sources_refusal_says_to_remove_units_or_render(
@@ -206,7 +206,7 @@ def test_conflicting_unit_sources_refusal_says_to_remove_units_or_render(
     reason = refused(host.write(tmp_path / "product"), capsys)
     assert "units/ and render cannot be combined" in reason
     assert "remove one" in reason
-    assert "deploy_unit is optional and can accompany either" in reason
+    assert "deploy_unit, check_unit and timers are optional and can accompany either" in reason
 
 
 def test_deploy_unit_writes_units_that_keep_deploying_the_product(
@@ -226,6 +226,54 @@ def test_deploy_unit_writes_units_that_keep_deploying_the_product(
     _ = capsys.readouterr()
     host.unit_content[TIMER] = "[Timer]\nOnBootSec=1\n[Install]\nWantedBy=timers.target\n"
     assert "which the product also brings" in refused(host.write(config.parent), capsys)
+
+
+def test_a_products_checks_run_from_the_unit_and_the_timers_that_the_section_states(host: Host, tmp_path: Path) -> None:
+    host.block |= {"check_unit": {"name": "monitor", "groups": ["systemd-journal"], "notify": "ping"},
+                   "credentials": {"ssm_prefix": "/example/", "region": "example-region"},
+                   "timers": {"unit": "monitor@{name}.service", "at": [{"name": "cost", "when": "*-*-* 05:00:00 Europe/Paris"}, {"name": "asks", "when": "*:0/5"}]}}
+    host.unit_content = {WORKER: host.unit_content[WORKER]}
+    host.block["enable"] = []
+    assert host.deploy(host_deploy.load(host.write(tmp_path / "bootstrap"))) == "ok"
+    assert {"cost.timer", "asks.timer"} <= set(host.systemd.active)
+    timer = (host.units / "cost.timer").read_text().splitlines()
+    assert {"OnCalendar=*-*-* 05:00:00 Europe/Paris", "Unit=monitor@cost.service"} <= {*timer}
+    unit = (host.units / "monitor@.service").read_text().splitlines()
+    live = host.root / "current"
+    assert {"SuccessExitStatus=3 4", "OnFailure=ping-fail@%i.service", "SupplementaryGroups=systemd-journal",
+            "Environment=AWS_DEFAULT_REGION=example-region", f"EnvironmentFile={live}/config/%i.conf", "MemoryMax=320M",
+            f"ExecStart={live}/venv/bin/python -I -m nousergon_lib.${{MODULE}} --publish $ARGS $DAYS"} <= {*unit}
+
+
+@pytest.mark.parametrize(("section", "why"), [
+    ({"check_unit": {"name": "own"}}, "deploy.check_unit writes unit 0, which the product also brings"),
+    ({"timers": {"unit": "own@{name}.service", "at": [{"name": "cost", "when": "daily"}, {"name": "own", "when": "hourly"}]}}, "deploy.timers writes unit 1, which the product also brings"),
+    ({"timers": {"unit": "own@{name}.service", "at": [{"name": "cost", "when": "daily"}, {"name": "cost", "when": "hourly"}]}}, "timers writes unit 1 a second time"),
+    ({"deploy_unit": {}, "enable": [], "timers": {"unit": "own@{name}.service", "at": [{"name": "example-deploy", "when": "hourly"}]}},
+     "timers writes unit 0 a second time"),
+    ({"timers": {"unit": "own@{name}.service", "at": [{"name": "example-deploy", "when": "hourly"}]}}, "enable[0] is a timer that timers writes"),
+    ({"timers": {"unit": "own@{name}.service", "at": []}}, "timers.at"),
+    ({"timers": {"unit": "own@.service", "at": [{"name": "cost", "when": "hourly"}]}}, "timers.unit"),
+    ({"timers": {"unit": "own@{name}.service", "at": [{"name": "cost", "when": "hourly\nUnit=other.service"}]}}, "timers.at"),
+    ({"timers": {"unit": "own@{name}.service", "at": [{"name": "a/b", "when": "hourly"}]}}, "timers.at.0.name"),
+    ({"check_unit": {}}, "check_unit.name"),
+])
+def test_a_written_unit_that_has_two_homes_or_no_sense_is_refused(
+    host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str], section: dict[str, object], why: str
+) -> None:
+    host.block |= section
+    host.unit_content |= {"own@.service": "[Service]\nType=oneshot\n", "own.timer": f"[Timer]\nOnCalendar=hourly\n{INSTALL}"}
+    assert why in refused(host.write(tmp_path / "product"), capsys)
+
+
+def test_a_name_written_twice_is_refused_before_a_product_that_renders_its_units_is_built(
+    host: Host, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    host.block |= {"render": ["render", "{units}"],
+                   "timers": {"unit": "a@{name}.service", "at": [{"name": "cost", "when": "daily"}] * 2}}
+    config = host.write(tmp_path / "product")
+    shutil.rmtree(config.parent / "units")
+    assert "timers writes unit 1 a second time" in refused(config, capsys)
 
 
 def test_failed_qualification_diagnostics_leak_into_the_published_failure(
@@ -286,6 +334,7 @@ GIT_ERROR = "fatal: unable to access 'https://user@private-git.invalid/private-t
         ({"enable": [TIMER, "private-text.timer"]}, "enable[1] is not shipped"),
         ({"private-text": 1}, "deploy: Value error, unknown key at position "),
         ({"health": {"private-text": 1}}, "deploy.health: Value error, unknown key at position 0"),
+        ({"timers": {"unit": "a@{name}.service", "at": [{"name": "private-text/", "when": "daily"}]}}, "deploy.timers.at.0.name: "),
         ({"release": {"version": "1", "lock_sha256": "private-text"}}, "deploy.release.lock_sha256: "),
         ({"git": GIT_ERROR}, "CommandFailed at host_release.py:"),
         ({"alarm": "private-text"}, "MetricName: not "),
@@ -929,12 +978,13 @@ def test_invalid_agent_json_names_the_file_and_line(repository: Repository, caps
 
 
 def test_since_does_not_discard_exceptions_for_generated_services(repository: Repository) -> None:
-    repository.host.block["deploy_unit"] = {}
+    repository.host.block |= {"deploy_unit": {}, "check_unit": {"name": "monitor"}}
     repository.put("example/config.yaml", {"deploy": repository.host.block})
     for name in ("example-deploy.service", TIMER):
         (repository.root / "example/units" / name).unlink()
     _log_agent(repository, [{"units": [WORKER]}],
-               left_out={"own.service": "logs elsewhere", "example-deploy.service": "logs elsewhere"})
+               left_out={"own.service": "logs elsewhere", "example-deploy.service": "logs elsewhere",
+                         "monitor@.service": "logs elsewhere"})
     assert repository.check() == 0
     _ = repository.git("commit", "--quiet", "-m", "base")
     repository.put("notes/change.yaml", "x: 1")
@@ -1080,6 +1130,19 @@ def test_a_missing_or_bad_artifact_registry_fails_check_repository(
         assert "registry.yaml: the artifact registry is missing" in err
     elif case == "misspelled-key":
         assert "registry.yaml:" in err and "sla_minutes_after_crom" in err
+
+
+def test_a_unit_that_an_unchanged_product_has_written_for_it_cannot_be_brought_by_another(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waiting = yaml.safe_load((repository.root / "waiting/config.yaml").read_text())
+    waiting["deploy"]["timers"] = {"unit": "a@{name}.service", "at": [{"name": "cost", "when": "hourly"}]}
+    repository.put("waiting/config.yaml", waiting)
+    assert repository.check() == 0
+    _ = repository.git("commit", "--quiet", "-m", "base")
+    repository.put("example/units/cost.timer", "[Timer]\nOnCalendar=hourly\n")
+    assert repository.check("--since", "HEAD") == 1
+    assert "waiting: cost.timer is also a unit of example" in capsys.readouterr().err
 
 
 def test_two_products_that_bring_the_same_unit_are_refused(
@@ -1330,6 +1393,15 @@ def test_an_enabled_unit_without_a_component_row_is_refused_once_the_product_is_
     else:
         assert repository.check() == 0
         assert capsys.readouterr().err == ""
+
+
+def test_a_timer_that_the_section_states_needs_a_component_row_too(
+    repository: Repository, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repository.host.block["timers"] = {"unit": "own@{name}.service", "at": [{"name": "cost", "when": "hourly"}]}
+    _ = repository.host.write(repository.root / "example")
+    assert repository.check() == 1
+    assert "example: cost.timer has no component row" in capsys.readouterr().err
 
 
 def test_a_broken_site_or_first_boot_file_fails_before_it_can_merge(
